@@ -1,0 +1,173 @@
+use crate::DaemonError;
+use governor_core::GovernorConfig;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Resolved filesystem paths for a Governor daemon instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimePaths {
+    pub socket_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub state_path: PathBuf,
+    pub audit_path: PathBuf,
+    pub pid_path: PathBuf,
+}
+
+/// Expands a leading `~` or `~/` using `HOME` (pure env lookup, zero external deps).
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// Default state directory (`~/.local/state/governor`).
+pub fn default_state_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("governor");
+    }
+    expand_tilde("~/.local/state/governor")
+}
+
+/// Default config path (`~/.config/governor/governor.toml`).
+pub fn default_user_config_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("governor").join("governor.toml");
+    }
+    expand_tilde("~/.config/governor/governor.toml")
+}
+
+/// Loads optional `governor.toml` following precedence:
+/// 1. Explicit `--config` / `GOVERNOR_CONFIG` (error if missing)
+/// 2. `./governor.toml` (if present)
+/// 3. `~/.config/governor/governor.toml` (if present)
+/// 4. Zero-config `GovernorConfig::default()`
+pub fn load_config(
+    explicit: Option<&Path>,
+) -> Result<(GovernorConfig, Option<PathBuf>), DaemonError> {
+    if let Some(path) = explicit {
+        let expanded = expand_tilde(&path.to_string_lossy());
+        let raw = fs::read_to_string(&expanded).map_err(|e| {
+            DaemonError::Config(format!("failed to read `{}`: {e}", expanded.display()))
+        })?;
+        let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
+            DaemonError::Config(format!("invalid TOML in `{}`: {e}", expanded.display()))
+        })?;
+        return Ok((cfg, Some(expanded)));
+    }
+
+    let local = PathBuf::from("governor.toml");
+    if local.is_file() {
+        let raw = fs::read_to_string(&local).map_err(|e| {
+            DaemonError::Config(format!("failed to read `{}`: {e}", local.display()))
+        })?;
+        let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
+            DaemonError::Config(format!("invalid TOML in `{}`: {e}", local.display()))
+        })?;
+        return Ok((cfg, Some(local)));
+    }
+
+    let user_cfg = default_user_config_path();
+    if user_cfg.is_file() {
+        let raw = fs::read_to_string(&user_cfg).map_err(|e| {
+            DaemonError::Config(format!("failed to read `{}`: {e}", user_cfg.display()))
+        })?;
+        let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
+            DaemonError::Config(format!("invalid TOML in `{}`: {e}", user_cfg.display()))
+        })?;
+        return Ok((cfg, Some(user_cfg)));
+    }
+
+    Ok((GovernorConfig::default(), None))
+}
+
+/// Resolves daemon socket and state file paths.
+///
+/// If `--socket` / `GOVERNOR_SOCKET` is explicitly provided and `config.daemon.state_dir` is not
+/// explicitly configured, state files are co-located in the socket's parent directory so isolated
+/// test or per-workspace daemons never touch the default user state directory.
+pub fn resolve_runtime_paths(
+    socket_override: Option<&Path>,
+    config: &GovernorConfig,
+) -> RuntimePaths {
+    let socket_path = if let Some(sock) = socket_override {
+        expand_tilde(&sock.to_string_lossy())
+    } else if let Some(cfg_sock) = &config.daemon.socket {
+        expand_tilde(cfg_sock)
+    } else {
+        default_state_dir().join("governor.sock")
+    };
+
+    let state_dir = if let Some(cfg_dir) = &config.daemon.state_dir {
+        expand_tilde(cfg_dir)
+    } else if socket_override.is_some() {
+        socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_state_dir)
+    } else {
+        default_state_dir()
+    };
+
+    RuntimePaths {
+        state_path: state_dir.join("engine.json"),
+        audit_path: state_dir.join("audit.jsonl"),
+        pid_path: state_dir.join("daemon.pid"),
+        socket_path,
+        state_dir,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_override_colocates_state_dir_when_unconfigured() {
+        let cfg = GovernorConfig::default();
+        let sock = Path::new("/tmp/governor-test-iso/custom.sock");
+        let paths = resolve_runtime_paths(Some(sock), &cfg);
+        assert_eq!(paths.socket_path, sock);
+        assert_eq!(paths.state_dir, Path::new("/tmp/governor-test-iso"));
+        assert_eq!(
+            paths.state_path,
+            Path::new("/tmp/governor-test-iso/engine.json")
+        );
+        assert_eq!(
+            paths.audit_path,
+            Path::new("/tmp/governor-test-iso/audit.jsonl")
+        );
+    }
+
+    #[test]
+    fn explicit_config_file_loads_and_missing_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("governor.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+            [daemon]
+            default_ttl = "5m"
+            "#,
+        )
+        .unwrap();
+
+        let (cfg, loaded_path) = load_config(Some(&cfg_path)).unwrap();
+        assert_eq!(cfg.daemon.default_ttl_secs, 300);
+        assert_eq!(loaded_path.as_deref(), Some(cfg_path.as_path()));
+
+        let missing = dir.path().join("missing.toml");
+        assert!(load_config(Some(&missing)).is_err());
+    }
+}
