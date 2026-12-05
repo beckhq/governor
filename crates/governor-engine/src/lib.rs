@@ -30,6 +30,11 @@ pub enum AcquireOutcome {
 pub struct ResourcePolicy {
     pub max_ttl_secs: u64,
     pub max_shared_readers: Option<usize>,
+    /// When true (e.g., resource has a `postcondition` hook), an expired `Exclusive` lease
+    /// quarantines the resource as `Dirty` instead of promoting the next waiter onto an
+    /// unverified dirty state.
+    #[serde(default)]
+    pub quarantine_on_expire: bool,
 }
 
 impl Default for ResourcePolicy {
@@ -37,6 +42,7 @@ impl Default for ResourcePolicy {
         Self {
             max_ttl_secs: 3600,
             max_shared_readers: None,
+            quarantine_on_expire: false,
         }
     }
 }
@@ -353,7 +359,11 @@ impl<C: Clock> Engine<C> {
             entry.active_leases = still_active;
 
             if !expired_here.is_empty() {
+                let mut expired_exclusive = false;
                 for lease in &expired_here {
+                    if lease.mode == LeaseMode::Exclusive {
+                        expired_exclusive = true;
+                    }
                     self.events.push(AuditEvent {
                         timestamp: now,
                         resource: resource.clone(),
@@ -363,6 +373,10 @@ impl<C: Clock> Engine<C> {
                         fence: Some(lease.fence),
                         detail: None,
                     });
+                }
+                if expired_exclusive && entry.policy.quarantine_on_expire {
+                    entry.dirty_reason =
+                        Some("exclusive lease expired without passing postcondition".to_string());
                 }
                 expired_all.extend(expired_here);
                 let promoted = promote_waiters(entry, resource, now, &mut self.events);
@@ -804,6 +818,39 @@ mod tests {
             .acquire_or_enqueue(req("checkout", "lane-c", LeaseMode::Exclusive))
             .unwrap_err();
         assert!(matches!(err, GovernorError::ResourceDirty(_, _)));
+
+        let promoted_after_clear = engine.clear_dirty("checkout");
+        assert_eq!(promoted_after_clear.len(), 1);
+        assert_eq!(promoted_after_clear[0].owner, "lane-b");
+    }
+
+    #[test]
+    fn expired_exclusive_lease_quarantines_dirty_when_policy_enabled() {
+        let clk = clock();
+        let mut engine = Engine::new(clk.clone());
+        engine.set_policy(
+            "checkout",
+            ResourcePolicy {
+                quarantine_on_expire: true,
+                ..ResourcePolicy::default()
+            },
+        );
+
+        let _ = engine
+            .acquire_or_enqueue(req("checkout", "lane-a", LeaseMode::Exclusive))
+            .unwrap();
+        let _ = engine
+            .acquire_or_enqueue(req("checkout", "lane-b", LeaseMode::Exclusive))
+            .unwrap();
+
+        clk.advance(Duration::seconds(301));
+        let (expired, promoted) = engine.expire_stale();
+        assert_eq!(expired.len(), 1);
+        assert!(
+            promoted.is_empty(),
+            "must not promote onto unverified dirty tree"
+        );
+        assert_eq!(engine.snapshots()[0].status, ResourceStatusKind::Dirty);
 
         let promoted_after_clear = engine.clear_dirty("checkout");
         assert_eq!(promoted_after_clear.len(), 1);
