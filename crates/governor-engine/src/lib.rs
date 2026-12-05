@@ -46,6 +46,10 @@ pub struct PendingReap {
     pub lease_id: String,
     pub fence: FenceToken,
     pub pgids: Vec<TrackedPgid>,
+    /// When true, this release still requires a `postcondition` hook to succeed before promotion.
+    /// If the daemon crashes before finalizing the postcondition, recovery quarantines `Dirty`.
+    #[serde(default)]
+    pub requires_postcondition: bool,
 }
 
 /// Serializable resource policy enforced by the pure engine.
@@ -322,6 +326,16 @@ impl<C: Clock> Engine<C> {
             .collect()
     }
 
+    /// Returns all resource names that currently have an immediately promotable head waiter.
+    pub fn resources_with_promotable_waiters(&self) -> Vec<String> {
+        self.state
+            .resources
+            .iter()
+            .filter(|(name, _)| self.peek_promotable_waiter(name).is_some())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Returns all persisted pending PGID reap obligations for a single resource.
     pub fn pending_reaps_for(&self, resource: &str) -> Vec<PendingReap> {
         self.state
@@ -385,7 +399,21 @@ impl<C: Clock> Engine<C> {
         }
     }
 
-    /// Quarantines a resource as `Dirty` when tracked PGIDs refused to exit after `SIGKILL`.
+    /// Marks the PGIDs of a pending release reap as cleanly reaped while retaining the
+    /// durable `PendingReap` barrier until the release's `postcondition` hook succeeds.
+    pub fn clear_pending_reap_pgids(&mut self, resource: &str, lease_id: &str) {
+        if let Some(entry) = self.state.resources.get_mut(resource) {
+            for pr in &mut entry.pending_reap {
+                if pr.lease_id == lease_id {
+                    pr.pgids.clear();
+                }
+            }
+        }
+    }
+
+    /// Quarantines a resource as `Dirty` when tracked PGIDs refused to exit or a postcondition
+    /// release was interrupted, removing the reconciled `PendingReap` entry so the sweeper does
+    /// not spin on an already-quarantined resource.
     pub fn fail_reap_quarantine(&mut self, resource: &str, lease_id: &str, reason: String) {
         let now = self.clock.now();
         if let Some(entry) = self.state.resources.get_mut(resource) {
@@ -394,6 +422,7 @@ impl<C: Clock> Engine<C> {
                 .iter()
                 .find(|pr| pr.lease_id == lease_id)
                 .map(|pr| (pr.owner.clone(), pr.fence));
+            entry.pending_reap.retain(|pr| pr.lease_id != lease_id);
             entry.dirty_reason = Some(reason.clone());
             self.events.push(AuditEvent {
                 timestamp: now,
@@ -724,6 +753,7 @@ impl<C: Clock> Engine<C> {
                 lease_id: removed.lease_id.clone(),
                 fence: removed.fence,
                 pgids: reap_targets,
+                requires_postcondition: false,
             });
         }
 
@@ -756,10 +786,14 @@ impl<C: Clock> Engine<C> {
 
     /// Removes an active lease with tracked PGIDs into a durable `PendingReap` barrier before
     /// clean release finalization, postcondition hooks, or waiter promotion.
+    ///
+    /// When `requires_postcondition` is true, the barrier remains persisted across reaping until
+    /// the postcondition hook succeeds (or crash recovery quarantines the resource `Dirty`).
     pub fn begin_release_reap(
         &mut self,
         resource: &str,
         lease_id: &str,
+        requires_postcondition: bool,
     ) -> Result<(Lease, Vec<TrackedPgid>), GovernorError> {
         let now = self.clock.now();
         let entry = self
@@ -776,12 +810,13 @@ impl<C: Clock> Engine<C> {
 
         let removed = entry.active_leases.remove(idx);
         let reap_targets = collect_tracked_pgids(&removed);
-        if !reap_targets.is_empty() {
+        if !reap_targets.is_empty() || requires_postcondition {
             entry.pending_reap.push(PendingReap {
                 owner: removed.owner.clone(),
                 lease_id: removed.lease_id.clone(),
                 fence: removed.fence,
                 pgids: reap_targets.clone(),
+                requires_postcondition,
             });
         }
         self.events.push(AuditEvent {
@@ -988,6 +1023,7 @@ impl<C: Clock> Engine<C> {
                 lease_id: removed.lease_id.clone(),
                 fence: removed.fence,
                 pgids: reap_targets,
+                requires_postcondition: false,
             });
         }
 
@@ -1103,6 +1139,7 @@ impl<C: Clock> Engine<C> {
                         lease_id: lease.lease_id.clone(),
                         fence: lease.fence,
                         pgids: reap_targets,
+                        requires_postcondition: false,
                     });
                 }
                 self.events.push(AuditEvent {

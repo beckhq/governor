@@ -580,8 +580,42 @@ mod tests {
         assert!(!res.sent_sigterm);
     }
 
+    #[test]
+    fn verify_tracked_identity_rejects_missing_anchors_and_boot_mismatch() {
+        let missing = TrackedPgid {
+            pgid: 999_999,
+            boot_time_secs: None,
+            start_time_us: None,
+        };
+        assert_eq!(
+            verify_tracked_identity(&missing),
+            IdentityVerdict::Unverifiable
+        );
+
+        let partial = TrackedPgid {
+            pgid: 999_999,
+            boot_time_secs: current_boot_time_secs(),
+            start_time_us: None,
+        };
+        assert_eq!(
+            verify_tracked_identity(&partial),
+            IdentityVerdict::Unverifiable
+        );
+
+        let wrong_boot = TrackedPgid {
+            pgid: 999_999,
+            boot_time_secs: Some(1_000_000),
+            start_time_us: Some(12345),
+        };
+        assert_eq!(verify_tracked_identity(&wrong_boot), IdentityVerdict::Stale);
+    }
+
     #[tokio::test]
+    #[ignore = "OS process-reaping test: run with GOVERNOR_INTEGRATION_TESTS=1 cargo test -- --ignored"]
     async fn refuses_unverifiable_and_mismatched_start_time_on_live_pgid() {
+        if std::env::var("GOVERNOR_INTEGRATION_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
         let mut cmd = tokio::process::Command::new("sleep");
         cmd.arg("10");
         #[cfg(unix)]

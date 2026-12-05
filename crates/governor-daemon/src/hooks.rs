@@ -317,7 +317,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "OS process-reaping test: run with GOVERNOR_INTEGRATION_TESTS=1 cargo test -- --ignored"]
     async fn hook_timeout_bounds_backgrounded_child_holding_pipes_open() {
+        if std::env::var("GOVERNOR_INTEGRATION_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
         let ctx = HookContext {
             resource: "db".to_string(),
             owner: "lane:1".to_string(),

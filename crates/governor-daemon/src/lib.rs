@@ -860,4 +860,76 @@ mod tests {
 
         daemon.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn crash_recovery_quarantines_interrupted_postcondition_release_instead_of_promoting() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+
+        // Simulate state persisted mid-release after `begin_release_reap(..., true)` right before crash,
+        // with a durable waiter queued behind it.
+        let mut engine = governor_engine::Engine::new(governor_core::SystemClock);
+        let l1 = match engine
+            .acquire_or_enqueue(governor_engine::AcquireRequest {
+                resource: "checkout".into(),
+                owner: "holder".into(),
+                mode: LeaseMode::Exclusive,
+                priority: 0,
+                ttl_secs: 300,
+                max_shared_readers: None,
+                command: None,
+                invocation_id: None,
+                try_only: false,
+                transient: false,
+                meta: BTreeMap::new(),
+            })
+            .unwrap()
+        {
+            governor_engine::AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        engine
+            .acquire_or_enqueue(governor_engine::AcquireRequest {
+                resource: "checkout".into(),
+                owner: "waiting-next".into(),
+                mode: LeaseMode::Exclusive,
+                priority: 0,
+                ttl_secs: 300,
+                max_shared_readers: None,
+                command: None,
+                invocation_id: None,
+                try_only: false,
+                transient: false,
+                meta: BTreeMap::new(),
+            })
+            .unwrap();
+        let _ = engine
+            .begin_release_reap("checkout", &l1.lease_id, true)
+            .unwrap();
+        save_engine_state(&paths.state_path, engine.state()).unwrap();
+
+        let daemon = DaemonServer::start_background(GovernorConfig::default(), paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        // Startup recovery MUST quarantine Dirty and MUST NOT promote `waiting-next`.
+        let st = client
+            .request(&RpcRequest::Status {
+                resource: Some("checkout".into()),
+            })
+            .await
+            .unwrap();
+        match st {
+            RpcResponse::Status { resources } => {
+                assert_eq!(resources[0].status, ResourceStatusKind::Dirty);
+                assert!(resources[0].active_leases.is_empty());
+                assert_eq!(resources[0].queue.len(), 1);
+                assert_eq!(resources[0].queue[0].owner, "waiting-next");
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+
+        daemon.shutdown().await.unwrap();
+    }
 }

@@ -200,7 +200,10 @@ impl DaemonShared {
         }
     }
 
-    fn notify_waiter_granted(&self, lease: &Lease) {
+    /// Notifies all registered blocking subscribers for `lease`'s waiter key.
+    /// Returns `true` iff there were blocking subscribers AND every single send failed
+    /// (meaning all receivers already dropped, so the newly minted lease must be cancelled).
+    fn notify_waiter_granted(&self, lease: &Lease) -> bool {
         let key = (
             lease.resource.clone(),
             lease.owner.clone(),
@@ -215,15 +218,19 @@ impl DaemonShared {
             && !list.is_empty()
         {
             let delivery = GrantDelivery::new(lease.clone(), list.len());
+            let mut all_failed = false;
             for (_, tx) in list {
                 if tx
                     .send(WaitOutcome::Granted(Arc::clone(&delivery)))
                     .is_err()
+                    && delivery.mark_failed()
                 {
-                    let _ = delivery.mark_failed();
+                    all_failed = true;
                 }
             }
+            return all_failed;
         }
+        false
     }
 
     fn notify_waiter_cancelled(
@@ -472,8 +479,21 @@ async fn recover_pending_reaps(shared: Arc<DaemonShared>) {
             &pr.owner,
             pr.fence,
             &pr.pgids,
+            !pr.requires_postcondition,
         )
         .await;
+        if pr.requires_postcondition {
+            // Daemon crashed mid-release before postcondition succeeded: fail closed and quarantine.
+            let mut engine = shared.engine.lock().expect("engine mutex poisoned");
+            let (prev_state, prev_events) = engine.snapshot_state();
+            engine.fail_reap_quarantine(
+                &resource,
+                &pr.lease_id,
+                "release interrupted by daemon restart before postcondition completed".to_string(),
+            );
+            engine.complete_reap(&resource, &pr.lease_id);
+            let _ = shared.commit_locked(&mut engine, prev_state, prev_events);
+        }
         let _ = promote_and_notify_locked(&shared, &resource).await;
     }
 }
@@ -516,15 +536,64 @@ fn cleanup_runtime_files(paths: &RuntimePaths) {
     let _ = fs::remove_file(&paths.pid_path);
 }
 
+const WRITE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
+
+async fn wait_until_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn write_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    resp: &RpcResponse,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Result<(), DaemonError> {
+    let mut line = serde_json::to_string(resp)?;
+    line.push('\n');
+    tokio::select! {
+        res = tokio::time::timeout(WRITE_RESPONSE_TIMEOUT, async {
+            writer.write_all(line.as_bytes()).await?;
+            writer.flush().await
+        }) => match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(DaemonError::Io(err)),
+            Err(_) => Err(DaemonError::Timeout(
+                "timed out writing RPC response to client".to_string(),
+            )),
+        },
+        _ = wait_until_shutdown(shutdown_rx) => Err(DaemonError::Protocol(
+            "daemon shutting down during response write".to_string(),
+        )),
+    }
+}
+
+/// Best-effort bounded write for final shutdown error frames after `shutdown_rx` is already true,
+/// so a wedged/non-reading client can never stall daemon shutdown or retain `StateDirLock`.
+async fn write_shutdown_notice<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     resp: &RpcResponse,
 ) -> Result<(), DaemonError> {
     let mut line = serde_json::to_string(resp)?;
     line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
-    writer.flush().await?;
-    Ok(())
+    match tokio::time::timeout(SHUTDOWN_NOTICE_TIMEOUT, async {
+        writer.write_all(line.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(DaemonError::Io(err)),
+        Err(_) => Err(DaemonError::Timeout(
+            "timed out writing shutdown notice to client".to_string(),
+        )),
+    }
 }
 
 async fn handle_connection(
@@ -567,6 +636,7 @@ async fn handle_connection(
                         code: "invalid_request".to_string(),
                         message: err.to_string(),
                     },
+                    &mut shutdown_rx,
                 )
                 .await?;
                 continue;
@@ -582,10 +652,15 @@ async fn handle_connection(
                     state_dir: shared.paths.state_dir.display().to_string(),
                     uptime_secs: shared.started_at.elapsed().as_secs(),
                 };
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
             RpcRequest::Shutdown => {
-                write_response(&mut write_half, &RpcResponse::ShuttingDown).await?;
+                write_response(
+                    &mut write_half,
+                    &RpcResponse::ShuttingDown,
+                    &mut shutdown_rx,
+                )
+                .await?;
                 let _ = shared.shutdown_tx.send(true);
                 break;
             }
@@ -647,11 +722,11 @@ async fn handle_connection(
                         Err(err) => domain_error(err),
                     }
                 };
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
             RpcRequest::Release { resource, lease_id } => {
                 let resp = handle_release(&shared, &resource, &lease_id).await;
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
             RpcRequest::CancelLease {
                 resource,
@@ -667,7 +742,7 @@ async fn handle_connection(
                     reason,
                 )
                 .await;
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
             RpcRequest::AttachPgid {
                 resource,
@@ -701,7 +776,7 @@ async fn handle_connection(
                         message: msg,
                     },
                 };
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
             RpcRequest::Verify { resource, fence } => {
                 let resp = {
@@ -716,7 +791,7 @@ async fn handle_connection(
                         valid,
                     }
                 };
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
             RpcRequest::Status { resource } => {
                 let resources = {
@@ -726,14 +801,24 @@ async fn handle_connection(
                         None => engine.snapshots(),
                     }
                 };
-                write_response(&mut write_half, &RpcResponse::Status { resources }).await?;
+                write_response(
+                    &mut write_half,
+                    &RpcResponse::Status { resources },
+                    &mut shutdown_rx,
+                )
+                .await?;
             }
             RpcRequest::QueueLs { resource } => {
                 let waiters = {
                     let engine = shared.engine.lock().expect("engine mutex poisoned");
                     engine.queue_for(&resource)
                 };
-                write_response(&mut write_half, &RpcResponse::Queue { resource, waiters }).await?;
+                write_response(
+                    &mut write_half,
+                    &RpcResponse::Queue { resource, waiters },
+                    &mut shutdown_rx,
+                )
+                .await?;
             }
             RpcRequest::QueueBump { resource, owner } => {
                 let res_lock = shared.resource_lock(&resource);
@@ -760,7 +845,7 @@ async fn handle_connection(
                         Err(err) => internal_error(err),
                     },
                 };
-                write_response(&mut write_half, &final_resp).await?;
+                write_response(&mut write_half, &final_resp, &mut shutdown_rx).await?;
             }
             RpcRequest::QueueReorder { resource, order } => {
                 let res_lock = shared.resource_lock(&resource);
@@ -787,22 +872,22 @@ async fn handle_connection(
                         Err(err) => internal_error(err),
                     },
                 };
-                write_response(&mut write_half, &final_resp).await?;
+                write_response(&mut write_half, &final_resp, &mut shutdown_rx).await?;
             }
             RpcRequest::QueueCancel { resource, owner } => {
                 let resp = handle_queue_cancel(&shared, &resource, &owner).await;
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
             RpcRequest::ClearDirty { resource } => {
                 let resp = handle_clear_dirty(&shared, &resource).await;
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
             RpcRequest::Audit { resource, limit } => {
                 let resp = match shared.audit_log.tail(resource.as_deref(), limit) {
                     Ok(events) => RpcResponse::Audit { events },
                     Err(err) => internal_error(DaemonError::Storage(err)),
                 };
-                write_response(&mut write_half, &resp).await?;
+                write_response(&mut write_half, &resp, &mut shutdown_rx).await?;
             }
         }
     }
@@ -869,7 +954,7 @@ where
             engine.validate_acquire_request(&acquire_req).err()
         };
         if let Some(err) = validation_err {
-            write_response(writer, &domain_error(err)).await?;
+            write_response(writer, &domain_error(err), shutdown_rx).await?;
             return Ok(());
         }
 
@@ -899,7 +984,7 @@ where
                 let next_fence = match next_fence_res {
                     Ok(f) => f,
                     Err(err) => {
-                        write_response(writer, &domain_error(err)).await?;
+                        write_response(writer, &domain_error(err), shutdown_rx).await?;
                         return Ok(());
                     }
                 };
@@ -933,7 +1018,7 @@ where
                             .err()
                     };
                     if let Some(err) = persist_err {
-                        write_response(writer, &internal_error(err)).await?;
+                        write_response(writer, &internal_error(err), shutdown_rx).await?;
                         return Ok(());
                     }
                     write_response(
@@ -945,6 +1030,7 @@ where
                                 params.resource, outcome.detail
                             ),
                         },
+                        shutdown_rx,
                     )
                     .await?;
                     return Ok(());
@@ -967,7 +1053,7 @@ where
         let outcome = match acquire_result {
             Ok(out) => out,
             Err(err_resp) => {
-                write_response(writer, &err_resp).await?;
+                write_response(writer, &err_resp, shutdown_rx).await?;
                 return Ok(());
             }
         };
@@ -982,17 +1068,19 @@ where
                     &RpcResponse::Granted {
                         lease: lease.clone(),
                     },
+                    shutdown_rx,
                 )
                 .await
                 {
                     if freshly_minted {
-                        cancel_undelivered_lease_locked(
+                        cancel_undelivered_lease_without_promote_locked(
                             shared,
                             &lease.resource,
                             &lease.lease_id,
                             "client disconnected before immediate grant delivery",
                         )
                         .await;
+                        let _ = promote_and_notify_locked(shared, &lease.resource).await;
                     }
                     return Err(err);
                 }
@@ -1008,21 +1096,31 @@ where
                         resource: params.resource,
                         queue_len,
                     },
+                    shutdown_rx,
                 )
                 .await?;
                 return Ok(());
             }
             AcquireOutcome::Queued { position, waiter } => {
                 if !params.wait {
-                    write_response(writer, &RpcResponse::Queued { position, waiter }).await?;
+                    write_response(
+                        writer,
+                        &RpcResponse::Queued { position, waiter },
+                        shutdown_rx,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 let (tx, rx) = oneshot::channel();
                 let reg_id = shared.register_waiter(waiter_key.clone(), tx);
 
                 // If writing the initial Queued line fails, immediately clean up registration & waiter.
-                if let Err(err) =
-                    write_response(writer, &RpcResponse::Queued { position, waiter }).await
+                if let Err(err) = write_response(
+                    writer,
+                    &RpcResponse::Queued { position, waiter },
+                    shutdown_rx,
+                )
+                .await
                 {
                     if shared.unregister_waiter(&waiter_key, reg_id)
                         == UnregisterOutcome::LastRemoved
@@ -1055,7 +1153,11 @@ where
         res = &mut wait_rx => {
             match res {
                 Ok(WaitOutcome::Granted(delivery)) => {
-                    match write_response(writer, &RpcResponse::Granted { lease: delivery.lease.clone() }).await {
+                    match write_response(
+                        writer,
+                        &RpcResponse::Granted { lease: delivery.lease.clone() },
+                        shutdown_rx,
+                    ).await {
                         Ok(()) => {
                             delivery.mark_delivered();
                         }
@@ -1075,16 +1177,23 @@ where
                     }
                 }
                 Ok(WaitOutcome::Cancelled(reason)) => {
-                    write_response(writer, &RpcResponse::Error {
-                        code: "cancelled".to_string(),
-                        message: reason,
-                    }).await?;
+                    if *shutdown_rx.borrow() {
+                        let _ = write_shutdown_notice(writer, &RpcResponse::Error {
+                            code: "cancelled".to_string(),
+                            message: reason,
+                        }).await;
+                    } else {
+                        write_response(writer, &RpcResponse::Error {
+                            code: "cancelled".to_string(),
+                            message: reason,
+                        }, shutdown_rx).await?;
+                    }
                 }
                 Err(_) => {
-                    write_response(writer, &RpcResponse::Error {
+                    let _ = write_shutdown_notice(writer, &RpcResponse::Error {
                         code: "daemon_shutdown".to_string(),
                         message: "daemon closed wait channel".to_string(),
-                    }).await?;
+                    }).await;
                 }
             }
         }
@@ -1099,7 +1208,7 @@ where
             write_response(writer, &RpcResponse::Error {
                 code: "wait_timeout".to_string(),
                 message: format!("timed out waiting for resource `{}`", params.resource),
-            }).await?;
+            }, shutdown_rx).await?;
         }
         _ = reader.read_line(&mut disconnect_buf) => {
             settle_abandoned_subscriber(
@@ -1118,18 +1227,21 @@ where
                 &mut wait_rx,
                 "daemon shutting down",
             ).await;
-            write_response(writer, &RpcResponse::Error {
+            let _ = write_shutdown_notice(writer, &RpcResponse::Error {
                 code: "daemon_shutdown".to_string(),
                 message: "daemon shutting down".to_string(),
-            }).await?;
+            }).await;
         }
     }
 
     Ok(())
 }
 
-/// Settles a blocking subscriber exiting via timeout, EOF, or shutdown without ever revoking
-/// a lease that another concurrent subscriber received (or is still awaiting).
+/// Settles a blocking subscriber exiting via timeout, EOF, or shutdown.
+///
+/// Acquires `resource_lock` BEFORE unregistering so settlement is strictly serialized with
+/// `promote_and_notify_locked` (preventing a concurrent promotion from minting a lease after
+/// the last subscriber unregistered), and cancels a promoted lease ONLY if every subscriber failed.
 async fn settle_abandoned_subscriber(
     shared: &Arc<DaemonShared>,
     waiter_key: &WaiterKey,
@@ -1137,11 +1249,11 @@ async fn settle_abandoned_subscriber(
     wait_rx: &mut oneshot::Receiver<WaitOutcome>,
     reason: &str,
 ) {
+    let res_lock = shared.resource_lock(&waiter_key.0);
+    let _guard = res_lock.lock().await;
     match shared.unregister_waiter(waiter_key, reg_id) {
         UnregisterOutcome::StillSubscribed => {}
         UnregisterOutcome::LastRemoved => {
-            let res_lock = shared.resource_lock(&waiter_key.0);
-            let _guard = res_lock.lock().await;
             let _ = cancel_abandoned_waiter_locked(
                 shared,
                 &waiter_key.0,
@@ -1154,21 +1266,22 @@ async fn settle_abandoned_subscriber(
             if let Ok(WaitOutcome::Granted(delivery)) = wait_rx.try_recv()
                 && delivery.mark_failed()
             {
-                let _ = handle_cancel_lease(
+                cancel_undelivered_lease_without_promote_locked(
                     shared,
                     &delivery.lease.resource,
-                    Some(&delivery.lease.lease_id),
-                    None,
-                    Some(reason.to_string()),
+                    &delivery.lease.lease_id,
+                    reason,
                 )
                 .await;
+                let _ = promote_and_notify_locked(shared, &delivery.lease.resource).await;
             }
         }
     }
 }
 
-/// Cancels a freshly minted lease that could not be delivered to its caller while `resource_lock` is held.
-async fn cancel_undelivered_lease_locked(
+/// Cancels a freshly minted lease that could not be delivered to its caller while `resource_lock`
+/// is held, without recursively invoking `promote_and_notify_locked`.
+async fn cancel_undelivered_lease_without_promote_locked(
     shared: &Arc<DaemonShared>,
     resource: &str,
     lease_id: &str,
@@ -1199,10 +1312,10 @@ async fn cancel_undelivered_lease_locked(
                 &removed.owner,
                 removed.fence,
                 &tracked,
+                true,
             )
             .await;
         }
-        let _ = promote_and_notify_locked(shared, resource).await;
     }
 }
 
@@ -1240,13 +1353,23 @@ async fn handle_release(shared: &Arc<DaemonShared>, resource: &str, lease_id: &s
     };
 
     let tracked_pgids = collect_tracked_pgids(&lease);
+    let post_cmd = if lease.mode == LeaseMode::Exclusive {
+        shared
+            .config
+            .hooks_for(resource)
+            .and_then(|h| h.postcondition.clone())
+    } else {
+        None
+    };
+
     if !tracked_pgids.is_empty() {
-        // Enforce a durable daemon-side reap barrier before clean release, postcondition, or
-        // promotion so surviving tracked processes can never overlap the next holder.
+        let requires_postcondition = post_cmd.is_some();
+        // Enforce a durable daemon-side reap (and postcondition) barrier before clean release or
+        // promotion so neither surviving processes nor a crash mid-release can bypass postconditions.
         let (removed, reap_targets) = {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
             let (prev_state, prev_events) = engine.snapshot_state();
-            match engine.begin_release_reap(resource, lease_id) {
+            match engine.begin_release_reap(resource, lease_id, requires_postcondition) {
                 Ok(pair) => {
                     if let Err(err) = shared.commit_locked(&mut engine, prev_state, prev_events) {
                         return internal_error(err);
@@ -1264,6 +1387,7 @@ async fn handle_release(shared: &Arc<DaemonShared>, resource: &str, lease_id: &s
             &removed.owner,
             removed.fence,
             &reap_targets,
+            !requires_postcondition,
         )
         .await;
 
@@ -1276,12 +1400,7 @@ async fn handle_release(shared: &Arc<DaemonShared>, resource: &str, lease_id: &s
             };
         }
 
-        if removed.mode == LeaseMode::Exclusive
-            && let Some(post_cmd) = shared
-                .config
-                .hooks_for(resource)
-                .and_then(|h| h.postcondition.clone())
-        {
+        if let Some(post_cmd) = post_cmd {
             let timeout = Duration::from_secs(shared.config.effective_hook_timeout_secs(resource));
             let ctx = HookContext {
                 resource: removed.resource.clone(),
@@ -1304,6 +1423,7 @@ async fn handle_release(shared: &Arc<DaemonShared>, resource: &str, lease_id: &s
                     Some(removed.lease_id.clone()),
                     Some(removed.fence),
                 );
+                engine.complete_reap(resource, &removed.lease_id);
                 if let Err(err) = shared.commit_locked(&mut engine, prev_state, prev_events) {
                     return internal_error(err);
                 }
@@ -1320,6 +1440,9 @@ async fn handle_release(shared: &Arc<DaemonShared>, resource: &str, lease_id: &s
         {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
             let (prev_state, prev_events) = engine.snapshot_state();
+            if requires_postcondition {
+                engine.complete_reap(resource, &removed.lease_id);
+            }
             engine.record_event(
                 resource,
                 AuditEventKind::Released,
@@ -1343,12 +1466,7 @@ async fn handle_release(shared: &Arc<DaemonShared>, resource: &str, lease_id: &s
         };
     }
 
-    if lease.mode == LeaseMode::Exclusive
-        && let Some(post_cmd) = shared
-            .config
-            .hooks_for(resource)
-            .and_then(|h| h.postcondition.clone())
-    {
+    if let Some(post_cmd) = post_cmd {
         {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
             engine.record_event(
@@ -1422,6 +1540,9 @@ struct ReapBatchOutcome {
 /// Reaps tracked PGIDs under `resource_lock` and reconciles the persisted `PendingReap` entry.
 /// Quarantines the resource `Dirty` if any PGID reports `still_alive`, `rejected_unverifiable_identity`,
 /// or `rejected_unsafe`.
+///
+/// When `clear_barrier` is `false` (for a release awaiting a `postcondition` hook), clears the
+/// already-reaped PGID list while keeping the `PendingReap` barrier persisted until postcondition finishes.
 async fn reap_and_reconcile_locked(
     shared: &Arc<DaemonShared>,
     resource: &str,
@@ -1429,8 +1550,15 @@ async fn reap_and_reconcile_locked(
     owner: &str,
     fence: FenceToken,
     tracked: &[TrackedPgid],
+    clear_barrier: bool,
 ) -> ReapBatchOutcome {
     if tracked.is_empty() {
+        if clear_barrier {
+            let mut engine = shared.engine.lock().expect("engine mutex poisoned");
+            let (prev_state, prev_events) = engine.snapshot_state();
+            engine.complete_reap(resource, lease_id);
+            let _ = shared.commit_locked(&mut engine, prev_state, prev_events);
+        }
         return ReapBatchOutcome {
             reaped_pgids: Vec::new(),
             failure_reason: None,
@@ -1474,7 +1602,11 @@ async fn reap_and_reconcile_locked(
     if let Some(reason) = &failure_reason {
         engine.fail_reap_quarantine(resource, lease_id, reason.clone());
     } else {
-        engine.complete_reap(resource, lease_id);
+        if clear_barrier {
+            engine.complete_reap(resource, lease_id);
+        } else {
+            engine.clear_pending_reap_pgids(resource, lease_id);
+        }
         if !reaped_pgids.is_empty() {
             engine.record_event(
                 resource,
@@ -1525,6 +1657,7 @@ async fn handle_cancel_lease(
                 &removed.owner,
                 removed.fence,
                 &tracked,
+                true,
             )
             .await;
 
@@ -1719,8 +1852,12 @@ async fn promote_and_notify_locked(
                 promoted
             };
             if let Some(lease) = maybe_lease {
-                dispatch_promoted(shared, vec![lease.clone()]);
-                all_promoted.push(lease);
+                let delivered = dispatch_promoted_locked(shared, vec![lease]).await;
+                if delivered.is_empty() {
+                    // Blocking subscriber had already dropped before delivery; continue promoting next waiter.
+                    continue;
+                }
+                all_promoted.extend(delivered);
             }
             break;
         }
@@ -1739,18 +1876,33 @@ async fn promote_and_notify_locked(
             promoted
         };
 
-        dispatch_promoted(shared, batch.clone());
-        all_promoted.extend(batch);
+        let delivered = dispatch_promoted_locked(shared, batch).await;
+        all_promoted.extend(delivered);
     }
 
     Ok(all_promoted)
 }
 
-fn dispatch_promoted(shared: &Arc<DaemonShared>, promoted: Vec<Lease>) {
+/// Dispatches promoted leases to blocking subscribers and `on_grant` hooks while holding
+/// `resource_lock`. If every blocking subscriber for a promoted lease already disconnected,
+/// cancels that undelivered lease immediately instead of stranding it.
+async fn dispatch_promoted_locked(shared: &Arc<DaemonShared>, promoted: Vec<Lease>) -> Vec<Lease> {
+    let mut live_grants = Vec::with_capacity(promoted.len());
     for lease in promoted {
-        shared.notify_waiter_granted(&lease);
-        spawn_on_grant_hook(shared, lease);
+        if shared.notify_waiter_granted(&lease) {
+            cancel_undelivered_lease_without_promote_locked(
+                shared,
+                &lease.resource,
+                &lease.lease_id,
+                "all blocking subscribers disconnected before grant delivery",
+            )
+            .await;
+            continue;
+        }
+        spawn_on_grant_hook(shared, lease.clone());
+        live_grants.push(lease);
     }
+    live_grants
 }
 
 fn spawn_on_grant_hook(shared: &Arc<DaemonShared>, lease: Lease) {
@@ -1803,6 +1955,7 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
         let mut set: BTreeSet<String> =
             engine.resources_with_expired_leases().into_iter().collect();
         set.extend(engine.resources_with_pending_reaps());
+        set.extend(engine.resources_with_promotable_waiters());
         set
     };
 
@@ -1841,11 +1994,28 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
                 &pr.owner,
                 pr.fence,
                 &pr.pgids,
+                !pr.requires_postcondition,
             )
             .await;
+            if pr.requires_postcondition {
+                let mut engine = shared.engine.lock().expect("engine mutex poisoned");
+                let (prev_state, prev_events) = engine.snapshot_state();
+                engine.fail_reap_quarantine(
+                    &resource,
+                    &pr.lease_id,
+                    "release interrupted before postcondition completed".to_string(),
+                );
+                engine.complete_reap(&resource, &pr.lease_id);
+                let _ = shared.commit_locked(&mut engine, prev_state, prev_events);
+            }
         }
 
-        if expired.is_empty() && !did_reap {
+        let has_promotable = {
+            let engine = shared.engine.lock().expect("engine mutex poisoned");
+            engine.peek_promotable_waiter(&resource).is_some()
+        };
+
+        if expired.is_empty() && !did_reap && !has_promotable {
             continue;
         }
 
