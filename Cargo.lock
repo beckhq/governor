@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "governor-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "governor-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "governor-daemon"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "governor-engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "governor-core",

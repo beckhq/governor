@@ -1,6 +1,6 @@
 # Governor Architecture
 
-Governor is a local-first, single-binary Rust daemon and CLI for arbitrating shared non-cloneable resources across parallel processes and multi-turn AI coding agents.
+Governor is a local-first, single-binary Rust daemon and CLI for arbitrating shared non-cloneable resources and named resource pools across parallel processes, multi-turn AI coding agents, and multi-host worker fleets.
 
 ---
 
@@ -8,88 +8,96 @@ Governor is a local-first, single-binary Rust daemon and CLI for arbitrating sha
 
 ```text
 crates/
-├── governor-core/     # Pure domain types, duration parser, config schema, RPC protocol, Clock trait, SecretString
-├── governor-engine/   # Pure deterministic RW-lock queue, TTL lease, fencing & dirty-state FSM (zero I/O)
-├── governor-daemon/   # UDS server/client, config/path discovery, atomic 0600/0700 state + JSONL audit store, PGID reaper, hooks
-└── governor-cli/      # Single `governor` binary (clap CLI, --json, lazy auto-start, `run`, `bench`, `skill`)
+├── governor-core/     # Pure domain types, duration parser, config schema + validation, RPC protocol, Clock trait, SecretString, CallerRole
+├── governor-engine/   # Pure deterministic RW-lock queue, pool arbiter, TTL lease, stall tracker, monotonic counters & dirty-state FSM (zero I/O)
+├── governor-daemon/   # UDS + optional Axum HTTP/HTTPS + SSE server, bearer auth, live reload, atomic 0600/0700 state + JSONL audit store, host-aware PGID reaper, bounded hooks, embedded web console
+└── governor-cli/      # Single `governor` binary (clap CLI, --json, unified UDS/HTTP client, lazy local auto-start, `run`, `next`, `token`, `mcp`, `ui`, `bench`, `skill`)
+web/dist/              # Self-hosted zero-CDN Obsidian Studio console assets embedded via `rust-embed`
 ```
 
 ### Dependency Rules
 - `governor-core` has **zero** networking, subprocess, or filesystem I/O.
-- `governor-engine` depends **only** on `governor-core`. Every transition takes a deterministic `Clock` so unit tests simulate hours of contention, expirations, cancellations, and restarts in milliseconds with zero sleeps.
-- `governor-daemon` owns all OS side effects: Unix domain sockets (`0600` in `0700` dir), atomic state persistence (`write temp -> fsync -> rename`), append-only JSONL audit writes, POSIX process-group (`PGID`) tracking/reaping, and bounded shell hook execution.
-- `governor-cli` is a thin client + UX wrapper around `governor-daemon` (with transparent lazy daemon auto-start for `governor run`, `acquire`, `enqueue`, `status`/`ls`, `queue`, and `audit`).
+- `governor-engine` depends **only** on `governor-core`. Every state transition takes an injected deterministic `Clock` so unit tests simulate contention, pool scheduling, stall detection, expirations, cancellations, and restarts in milliseconds with zero sleeps.
+- `governor-daemon` owns all OS side effects: Unix domain sockets (`0600` in `0700` dir), optional `axum 0.8` HTTP/HTTPS + SSE transport with bearer auth, atomic state persistence (`create_new temp -> write -> fsync -> rename -> fsync parent dir`), append-only JSONL audit writes, host-aware POSIX process-group (`PGID`) tracking/reaping, bounded shell hook execution, and embedded web console assets.
+- `governor-cli` is a thin client + UX wrapper around `governor-daemon` (including `governor run`, `governor mcp` stdio server, `governor ui`, `governor token generate`, `governor bench`, and `governor skill`).
 
 ---
 
-## 2. Resource State Machine (`governor-engine`)
+## 2. Resource, Pool & Counter State Machine (`governor-engine`)
 
+### Resources
 Each named resource maintains:
 - **Durable monotonic fence counter (`FenceToken(u64)`):** Incremented on every grant (shared or exclusive) and persisted atomically before the grant is returned to a caller.
-- **Active lease set:** Either empty (`Idle`), one or more `Shared` leases (`HeldShared`), a single `Exclusive` lease (`HeldExclusive`), `Reaping` (while expired/cancelled PGIDs are being reaped under a persisted `PendingReap` barrier before any promotion), or `Dirty` quarantine when a `precondition` or `postcondition` fails, a reap fails to terminate processes, or an `Exclusive` lease expires/cancels under `quarantine_on_expire`.
+- **Active lease set:** `Idle`, `HeldShared`, `HeldExclusive`, `Reaping` (while expired/cancelled PGIDs or interrupted postcondition releases hold a durable `PendingReap` barrier), or `Dirty` quarantine.
+- **Per-lease watchdog state:** `last_activity_at` (set on grant, updated on `renew` and passing `stall_check`) and `stall_warned: bool` (ensuring stall alerts fire **at most once per fence**).
 - **Ordered waiter queue:** Priority-then-FIFO queue of pending `Shared` and `Exclusive` requests.
 
-### RW-Lock & Fairness Invariants
-1. **Shared concurrency & zero-config counting semaphores:** Multiple `Shared` holders may run concurrently up to the strictest active cap across configured `max_shared_readers` and per-call `--max N` whenever no `Exclusive` lease is active **and** no `Exclusive` waiter is waiting at the head of the queue.
-2. **Writer-starvation prevention:** Once an `Exclusive` request enters the queue, new `Shared` arrivals with equal or lower priority queue behind it instead of cutting in front.
-3. **Exclusive isolation:** An `Exclusive` lease is granted only when zero active leases exist and the resource is not `Dirty`.
-4. **Owner idempotency & invocation isolation:** Re-acquiring or enqueueing with an already-active or already-queued `(resource, owner)` in Tier 2 does not deadlock itself; it returns the existing unexpired lease/queue entry (or rejects conflicting mode upgrades explicitly). `governor run` attaches a unique per-invocation ID so concurrent `governor run` commands sharing an `--owner` serialize rather than sharing one exclusive lease.
-5. **Coordinator reordering & cancellation:** `queue bump`, `queue reorder`, and `queue cancel` serialize per resource, adjust waiting order deterministically, and immediately promote any newly unblocked waiters without disturbing active holders or breaking fence monotonicity.
-6. **Fail-closed exclusive expiry:** Whenever a resource defines a `postcondition` hook (auto-enabling `quarantine_on_expire`) or explicitly sets `quarantine_on_expire = true`, an expired or cancelled `Exclusive` lease quarantines the resource in `Dirty` rather than silently promoting the next waiter onto an unverified state. `Shared` expiries never dirty the resource.
+### Named Resource Pools (`[pools.<name>]`)
+- Pool names and `[resources.*]` names are validated to be strictly disjoint, with unique non-empty members.
+- Each pool maintains a single pool-level priority-FIFO queue, round-robin cursor (`rr_cursor`), and per-member `last_granted_member_at` timestamps supporting `order`, `least_recently_used`, and `round_robin` strategies.
+- **Pool-wide owner idempotency:** Re-acquiring pool `P` returns the caller's existing active lease on any member of `P` or existing waiter in `P.queue`.
+- **Dirty member skipping & precondition fallback:** `Dirty` members are automatically skipped; if an exclusive `precondition` fails on a candidate member, the daemon marks that member `Dirty`, fires `on_dirty`, and falls through to the next healthy member. If *all* members are `Dirty`, acquisition fails closed with `pool_all_members_dirty`.
+- **Direct vs. pool promotion arbitration:** When member `M` frees up, promotion arbitrates between `M`'s direct queue and every containing pool `P`'s queue by strict `(priority DESC, enqueued_at ASC)`.
+- **Canonical lock ordering:** The daemon always acquires `pool:<name>` locks (sorted) BEFORE `resource:<name>` locks (sorted) so concurrent pool operations and direct member operations can never deadlock.
+
+### Monotonic Counters (`governor next`)
+- Named `u64` counters in `EngineState.counters` allocate contiguous `[start, end]` ranges with checked overflow protection, persisted atomically alongside `engine.json` and audit-logged (`counter_allocated`).
 
 ---
 
 ## 3. Fencing Tokens & Bypass Prevention
 
-A TTL lease alone cannot stop a slow or paused agent whose lease expired from starting a build on top of the next holder. Governor closes that race with strictly monotonic fencing tokens:
-
-1. Every grant mints a unique `FenceToken(N)` where `N > previous_N` across the lifetime of the resource (persisted atomically to `engine.json` before acknowledging the grant).
-2. `governor run` exports `GOVERNOR_FENCE=N` into the child process environment; `governor acquire --json` returns `lease.fence`.
-3. Build, migration, or test wrapper scripts call:
-   ```bash
-   governor verify -r <resource> --fence "$GOVERNOR_FENCE"
-   ```
-4. `verify` succeeds (`exit 0`) **only** if the token matches a currently active, unexpired lease on `<resource>`. Any lapsed, released, cancelled, or unreachable-daemon state fails closed (`exit 1`).
+1. Every grant mints a strictly monotonic `FenceToken(N)` persisted atomically to `engine.json` before acknowledging the grant.
+2. `governor run` exports `GOVERNOR_FENCE=N` (plus `GOVERNOR_POOL` and `GOVERNOR_RESOURCE_META_<KEY>` when applicable); `governor acquire --json` returns `lease.fence`.
+3. Wrapper scripts verify with `governor verify -r <resource> --fence "$GOVERNOR_FENCE"` (`exit 0` iff currently active and unexpired; fails closed `exit 1` on expiry, cancellation, auth error, or network error).
 
 ---
 
-## 4. UDS IPC & Streaming Wait Protocol (`governor-daemon`)
+## 4. Transports: Local UDS + Optional HTTP/HTTPS & SSE (`governor-daemon`)
 
-- Clients communicate with the local daemon over a private Unix domain socket (`~/.local/state/governor/governor.sock`, mode `0600` in a `0700` directory; overridable via `--socket` / `GOVERNOR_SOCKET`) using newline-delimited JSON (`RpcRequest` / `RpcResponse`).
-- Blocking `acquire` / `run` requests stream an immediate `queued` notification when the resource is busy and block until promoted (`granted`), timed out (`wait_timeout`), or cancelled (`cancelled`). If a blocking client disconnects mid-wait, the daemon automatically removes its waiter entry and promotes any waiters unblocked by the removal.
-- A background sweep task runs every `sweep_interval_ms` (default `500ms`) to expire stale leases, reap recorded PGIDs, fire `on_expire`, and promote eligible waiters.
+- **Local UDS:** Private socket (`0600` inside `0700` state dir) speaking newline-delimited JSON (`RpcRequest` / `RpcResponse`).
+- **Optional HTTP/HTTPS (`axum 0.8`):** Configured under `[daemon.http]` (`listen`, optional `tls_cert` + `tls_key` via `rustls`).
+  - `GET /v1/health` — unauthenticated minimal liveness probe (`status` + `version`, zero lease details).
+  - `POST /v1/rpc` — JSON `RpcRequest` -> `RpcResponse` with constant-time bearer auth (`subtle::ConstantTimeEq`) and `CallerRole` enforcement (`read`, `worker`, `operator`).
+  - `POST /v1/acquire/stream` — SSE `text/event-stream` streaming `event: queued`, periodic `: keepalive` every `15s`, and terminal `event: granted` / `event: busy` / `event: error`. Dropping the HTTP connection triggers immediate waiter cleanup (`settle_abandoned_subscriber`) identically to UDS EOF.
+  - `GET /v1/status`, `GET /v1/audit`, `GET /v1/events` (SSE live audit broadcast via `tokio::sync::broadcast`).
+  - **Hard non-loopback security guard:** Refuses to bind any non-loopback address without at least one configured `[[auth.tokens]]` entry, and refuses live reloads that would strip all tokens from a non-loopback listener.
+- **Live Config Reload:** `governor daemon reload` and Unix `SIGHUP` parse and validate the new `governor.toml` and auth tokens before atomically swapping config/tokens, persisting updated policies, logging `config_reloaded`, triggering eligible promotions, and warning if restart-only fields changed.
 
 ---
 
-## 5. Pluggable Shell Hooks (100% Domain-Agnostic)
+## 5. Pluggable Shell Hooks & Watchdogs (100% Domain-Agnostic)
 
-Governor never embeds repository, database, or harness logic. Operators attach optional shell commands per resource in `governor.toml`:
+Hook precedence: `resources.<name>.hooks` -> `pools.<pool>.hooks` -> `daemon.hooks`.
 
 | Hook | Trigger | Failure Semantics |
 |---|---|---|
-| `precondition` | Before granting or promoting an `Exclusive` lease | Non-zero exit or timeout aborts the grant and marks the resource `Dirty` |
-| `postcondition` | Before finalizing an `Exclusive` release | Non-zero exit or timeout rejects clean release and marks the resource `Dirty` until remediated (`clear-dirty`) |
-| `on_grant` | After a new lease is granted (immediately or promoted from the queue) | Runs asynchronously with bounded timeout; audit-logged (`hook_failed`) on failure |
-| `on_expire` | After a lease expires and tracked PGIDs are reaped | Runs asynchronously with bounded timeout; audit-logged (`hook_failed`) on failure |
+| `precondition` | Before granting or promoting an `Exclusive` lease | Non-zero exit or timeout aborts the grant, marks the resource `Dirty`, fires `on_dirty` (and falls through to next healthy member in a pool) |
+| `postcondition` | Before finalizing an `Exclusive` release | Non-zero exit or timeout rejects clean release, marks `Dirty`, fires `on_postcondition_fail` and `on_dirty` |
+| `on_grant` | After a fresh lease is minted or promoted | Asynchronous with bounded timeout; audit-logged (`hook_failed`) on failure |
+| `on_expire` | After a lease expires | Asynchronous with bounded timeout; audit-logged (`hook_failed`) on failure |
+| `on_dirty` | Whenever a resource enters `Dirty` | Asynchronous; receives `GOVERNOR_EVENT=on_dirty` and `GOVERNOR_DIRTY_REASON` |
+| `on_postcondition_fail` | When `postcondition` fails on release | Asynchronous; receives `GOVERNOR_EVENT=on_postcondition_fail` and `GOVERNOR_DIRTY_REASON` |
+| `stall_check` | When `now - last_activity_at >= idle_warn_after` and `!stall_warned` | Exit `0` resets `last_activity_at`; non-zero marks `stall_warned = true` (at most once per fence), logs `stall_detected`, and fires `on_stall` |
+| `on_stall` | When stall detection triggers | Asynchronous; receives `GOVERNOR_EVENT=on_stall` and `GOVERNOR_DIRTY_REASON` |
 
-Every hook runs in its own POSIX process group (reaped on timeout) with bounded stdout/stderr pipe draining, scrubs inherited `GOVERNOR_META_*` variables before exporting validated metadata, and receives `GOVERNOR_RESOURCE`, `GOVERNOR_OWNER`, `GOVERNOR_LEASE_ID`, `GOVERNOR_FENCE`, `GOVERNOR_MODE`, `GOVERNOR_EVENT`, and sanitized `GOVERNOR_META_<KEY>` variables.
-
----
-
-## 6. Strict PGID-Only Process Reaping
-
-When `governor run` spawns a command:
-1. The child is started in a dedicated POSIX process group (`setpgid(0, 0)`).
-2. The child PGID is registered with the active lease via `AttachPgid` along with the host boot timestamp and process-group leader start timestamp.
-3. On lease expiry, explicit `governor cancel`, signal interruption (`SIGINT`/`SIGTERM`), or child exit cleanup, the reaper validates `pgid > 1`, `pgid != self_pgid`, matching host boot time, and matching leader start time (refusing stale post-reboot or PID-reused PGIDs), then signals **only** `-pgid` (`SIGTERM`, poll for `reap_grace`, then `SIGKILL` if still alive). If any process remains alive after `SIGKILL`, the resource is quarantined `Dirty` instead of promoting the next waiter.
-4. Persisted `PendingReap` barriers block new grants/promotions across expiry sweeps and daemon restarts until reaping completes.
-5. Governor **never** scans process tables by command name (`pkill`) and **never** deletes files or resets build caches directly.
+Every hook runs in its own POSIX process group with a unified timeout covering both child exit and bounded stdout/stderr pipe draining, scrubs inherited `GOVERNOR_META_*`, `GOVERNOR_RESOURCE_META_*`, `GOVERNOR_POOL`, and `GOVERNOR_DIRTY_REASON`, and keeps operator member metadata (`GOVERNOR_RESOURCE_META_*`) isolated from caller metadata (`GOVERNOR_META_*`).
 
 ---
 
-## 7. Persistence, Audit & Security Hygiene
+## 6. Strict Host-Aware PGID-Only Process Reaping
 
-- **Single-daemon lock & permissions:** The daemon holds an exclusive non-blocking `flock` on `state_dir/daemon.lock` for its lifetime. Private state directories are created with mode `0700` (without mutating pre-existing shared directories); state snapshots (`engine.json`), PID files, UDS sockets, and audit logs (`audit.jsonl`) are created with mode `0600` using symlink-safe opens (`O_NOFOLLOW` / `create_new`).
-- **Atomic writes:** State snapshots write to a unique sibling temporary file, call `sync_all()`, atomically `rename()` into place, and fsync the parent directory before acknowledging grants so crashes never corrupt or regress the fence counter.
-- **Redacted secrets:** Credentials and future remote bearer tokens use `governor_core::SecretString` (redacted `Debug`, `Display`, and default `Serialize`; `ZeroizeOnDrop`; `subtle::ConstantTimeEq`).
-- **Append-only JSONL audit log:** Every state transition records timestamp, resource, event kind, owner, lease ID, fence token, and optional detail metadata for offline inspection via `governor audit`.
+1. `governor run` starts its child in a dedicated POSIX process group (`setpgid(0, 0)`) and attaches `(pgid, boot_time_secs, start_time_us, host_id)`.
+2. Local PGIDs are validated against exact host boot time and exact live leader process start time before signalling `-pgid` (`SIGTERM` -> `reap_grace` -> `SIGKILL`).
+3. Remote PGIDs whose `host_id` differs from the hub's `host_id` are never signalled on the hub (marked `skipped_remote_host` without false quarantine); remote `governor run` wrappers reap their own local child PGID immediately when heartbeat `Renew` fails, expires, or is cancelled.
+4. Persisted `PendingReap` barriers (including `requires_postcondition`) block promotions across sweeps and crash restarts until cleanup completes.
+
+---
+
+## 7. Persistence, MCP & Embedded Console Security Hygiene
+
+- **Single-daemon lock & quiesce:** Exclusive `flock` on `state_dir/daemon.lock` is held until the UDS listener, HTTP/HTTPS listener, sweeper, all connection tasks, and all background hooks have completely quiesced.
+- **Private atomic storage:** `0700` owned state dir, `0600` `O_NOFOLLOW` files, atomic write-fsync-rename with `commit_locked` rollback on persistence failure.
+- **Redacted secrets:** `SecretString` redacts `Debug`, `Display`, and `Serialize`, zeroizes on drop, and compares in constant time (`subtle::ConstantTimeEq`).
+- **Stdio MCP (`governor mcp`):** Pure JSON-RPC 2.0 on stdout (diagnostics strictly on stderr) delegating directly to `DaemonClient`.
+- **Embedded Web Console (`web/dist/`):** Compiled into the binary via `rust-embed` with self-hosted SIL OFL fonts, zero CDN URLs, strict `Content-Security-Policy: default-src 'self'`, `Authorization: Bearer` headers (never URL tokens), and session-only (`sessionStorage`) operator unlock.
