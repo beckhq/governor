@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod client;
 pub mod hooks;
 pub mod paths;
@@ -5,19 +6,23 @@ pub mod reaper;
 pub mod server;
 pub mod storage;
 
+pub use auth::{
+    CallerContext, ResolvedAuthToken, authenticate_bearer, authorize_request, resolve_auth_tokens,
+};
 pub use client::{
     DEFAULT_RPC_TIMEOUT, DaemonClient, HOOK_RPC_TIMEOUT, ensure_daemon_running,
     spawn_detached_daemon,
 };
 pub use hooks::{HookContext, HookEvent, HookOutcome, run_hook, sanitize_hook_meta_key};
 pub use paths::{
-    RuntimePaths, default_state_dir, default_user_config_path, expand_tilde, load_config,
-    resolve_runtime_paths, resolve_runtime_paths_with_state_dir,
+    RuntimePaths, current_hostname, default_state_dir, default_user_config_path, expand_tilde,
+    load_config, resolve_host_id, resolve_runtime_paths, resolve_runtime_paths_with_state_dir,
 };
 pub use reaper::{
-    ReapResult, capture_tracked_pgid, current_boot_time_secs, is_pgid_alive, is_safe_target_pgid,
-    process_start_time_us, reap_pgid, reap_pgids, reap_tracked_pgid, reap_tracked_pgids,
-    validate_pgid_attachment,
+    ReapResult, capture_tracked_pgid, capture_tracked_pgid_with_host, current_boot_time_secs,
+    is_pgid_alive, is_safe_target_pgid, process_start_time_us, reap_pgid, reap_pgids,
+    reap_tracked_pgid, reap_tracked_pgid_for_host, reap_tracked_pgids, reap_tracked_pgids_for_host,
+    validate_pgid_attachment, validate_pgid_attachment_for_host,
 };
 pub use server::{DaemonServer, RunningDaemon};
 pub use storage::{
@@ -354,7 +359,7 @@ mod tests {
             .await
             .unwrap();
         match st {
-            RpcResponse::Status { resources } => {
+            RpcResponse::Status { resources, .. } => {
                 assert_eq!(resources[0].status, ResourceStatusKind::Dirty);
                 assert!(resources[0].active_leases.is_empty());
                 assert_eq!(resources[0].queue.len(), 1);
@@ -492,7 +497,7 @@ mod tests {
             .await
             .unwrap();
         match st {
-            RpcResponse::Status { resources } => {
+            RpcResponse::Status { resources, .. } => {
                 assert_eq!(resources[0].active_leases.len(), 2);
                 assert_eq!(resources[0].queue.len(), 1);
                 assert_eq!(resources[0].queue[0].owner, "w1");
@@ -537,7 +542,7 @@ mod tests {
             .await
             .unwrap();
         match st {
-            RpcResponse::Status { resources } => {
+            RpcResponse::Status { resources, .. } => {
                 assert_eq!(resources[0].status, ResourceStatusKind::Dirty);
                 assert_eq!(resources[0].last_fence, FenceToken(0));
             }
@@ -589,7 +594,7 @@ mod tests {
             .await
             .unwrap();
         match st {
-            RpcResponse::Status { resources } => {
+            RpcResponse::Status { resources, .. } => {
                 assert_eq!(resources[0].active_leases.len(), 1);
                 assert_eq!(resources[0].active_leases[0].owner, "waiter-2");
             }
@@ -647,7 +652,7 @@ mod tests {
             .await
             .unwrap();
         match st {
-            RpcResponse::Status { resources } => {
+            RpcResponse::Status { resources, .. } => {
                 assert_eq!(resources[0].status, ResourceStatusKind::Idle);
             }
             other => panic!("expected status, got {other:?}"),
@@ -676,6 +681,7 @@ mod tests {
                 try_only: false,
                 transient: false,
                 meta: BTreeMap::new(),
+                actor_token_id: None,
             })
             .unwrap();
         engine
@@ -691,6 +697,7 @@ mod tests {
                 try_only: false,
                 transient: true,
                 meta: BTreeMap::new(),
+                actor_token_id: None,
             })
             .unwrap();
         engine
@@ -706,6 +713,7 @@ mod tests {
                 try_only: false,
                 transient: false,
                 meta: BTreeMap::new(),
+                actor_token_id: None,
             })
             .unwrap();
         save_engine_state(&paths.state_path, engine.state()).unwrap();
@@ -882,6 +890,7 @@ mod tests {
                 try_only: false,
                 transient: false,
                 meta: BTreeMap::new(),
+                actor_token_id: None,
             })
             .unwrap()
         {
@@ -901,6 +910,7 @@ mod tests {
                 try_only: false,
                 transient: false,
                 meta: BTreeMap::new(),
+                actor_token_id: None,
             })
             .unwrap();
         let _ = engine
@@ -921,7 +931,7 @@ mod tests {
             .await
             .unwrap();
         match st {
-            RpcResponse::Status { resources } => {
+            RpcResponse::Status { resources, .. } => {
                 assert_eq!(resources[0].status, ResourceStatusKind::Dirty);
                 assert!(resources[0].active_leases.is_empty());
                 assert_eq!(resources[0].queue.len(), 1);
@@ -929,6 +939,308 @@ mod tests {
             }
             other => panic!("expected status, got {other:?}"),
         }
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pool_precondition_fallback_marks_bad_member_dirty_fires_on_dirty_and_grants_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let dirty_log = dir.path().join("dirty.log");
+        let sim2_ok = dir.path().join("sim2.ok");
+        fs::write(&sim2_ok, "ok").unwrap();
+
+        let cfg = GovernorConfig::from_toml_str(&format!(
+            r#"
+            [daemon.hooks]
+            on_dirty = "printf '%s|%s|%s' \"$GOVERNOR_RESOURCE\" \"$GOVERNOR_POOL\" \"$GOVERNOR_DIRTY_REASON\" > '{}'"
+
+            [resources.sim-1]
+            meta = {{ udid = "SIM-1" }}
+            [resources.sim-1.hooks]
+            precondition = "echo 'sim-1 crashed' >&2; exit 1"
+
+            [resources.sim-2]
+            meta = {{ udid = "SIM-2" }}
+            [resources.sim-2.hooks]
+            precondition = "test -f '{}'"
+
+            [pools.ios-sims]
+            members = ["sim-1", "sim-2"]
+            strategy = "order"
+            "#,
+            dirty_log.display(),
+            sim2_ok.display()
+        ))
+        .unwrap();
+
+        let daemon = DaemonServer::start_background(cfg, paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        let lease = match client
+            .request(&base_acquire("ios-sims", "lane-1", LeaseMode::Exclusive))
+            .await
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected fallback grant on sim-2, got {other:?}"),
+        };
+        assert_eq!(lease.resource, "sim-2");
+        assert_eq!(lease.pool.as_deref(), Some("ios-sims"));
+        assert_eq!(
+            lease.resource_meta.get("udid").map(String::as_str),
+            Some("SIM-2")
+        );
+
+        daemon.wait_hooks_idle().await;
+        let dirty_txt = fs::read_to_string(&dirty_log).unwrap();
+        assert!(dirty_txt.starts_with("sim-1|ios-sims|precondition failed:"));
+
+        let st = client
+            .request(&RpcRequest::Status {
+                resource: Some("sim-1".into()),
+            })
+            .await
+            .unwrap();
+        match st {
+            RpcResponse::Status { resources, .. } => {
+                assert_eq!(resources[0].status, ResourceStatusKind::Dirty);
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_config_reload_adds_pool_member_promotes_waiter_and_rejects_invalid_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let cfg_path = dir.path().join("governor.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+            [resources.slot-a]
+            meta = { slot = "a" }
+
+            [pools.workers]
+            members = ["slot-a"]
+            "#,
+        )
+        .unwrap();
+        let (cfg, loaded_path) = load_config(Some(&cfg_path)).unwrap();
+
+        let daemon =
+            DaemonServer::start_background_with_config_path(cfg, loaded_path, paths.clone())
+                .await
+                .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        let l1 = match client
+            .request(&base_acquire("workers", "lane-1", LeaseMode::Exclusive))
+            .await
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(l1.resource, "slot-a");
+
+        // Second waiter queues in pool `workers`.
+        assert!(matches!(
+            client
+                .request(&base_acquire("workers", "lane-2", LeaseMode::Exclusive))
+                .await
+                .unwrap(),
+            RpcResponse::Queued { position: 0, .. }
+        ));
+
+        // Write invalid config (pool/resource name collision) -> reload must fail without disturbing active lease!
+        fs::write(
+            &cfg_path,
+            r#"
+            [resources.workers]
+            [pools.workers]
+            members = ["slot-a"]
+            "#,
+        )
+        .unwrap();
+        let bad_reload = client.request(&RpcRequest::ReloadConfig).await.unwrap();
+        assert!(matches!(
+            bad_reload,
+            RpcResponse::Error { ref code, .. } if code == "config_reload_failed"
+        ));
+        assert!(matches!(
+            client
+                .request(&RpcRequest::Verify {
+                    resource: "slot-a".into(),
+                    fence: l1.fence,
+                })
+                .await
+                .unwrap(),
+            RpcResponse::Verified { valid: true, .. }
+        ));
+
+        // Now add `slot-b` to pool `workers` + change restart-only `socket` -> reload succeeds with warning and promotes `lane-2`!
+        fs::write(
+            &cfg_path,
+            r#"
+            [daemon]
+            socket = "/tmp/other-socket.sock"
+
+            [resources.slot-a]
+            meta = { slot = "a" }
+
+            [resources.slot-b]
+            meta = { slot = "b" }
+
+            [pools.workers]
+            members = ["slot-a", "slot-b"]
+            "#,
+        )
+        .unwrap();
+        let ok_reload = client.request(&RpcRequest::ReloadConfig).await.unwrap();
+        match ok_reload {
+            RpcResponse::ConfigReloaded {
+                resources_count,
+                pools_count,
+                warnings,
+                ..
+            } => {
+                assert_eq!(resources_count, 2);
+                assert_eq!(pools_count, 1);
+                assert!(!warnings.is_empty());
+            }
+            other => panic!("expected ConfigReloaded, got {other:?}"),
+        }
+
+        let st = client
+            .request(&RpcRequest::Status {
+                resource: Some("slot-b".into()),
+            })
+            .await
+            .unwrap();
+        match st {
+            RpcResponse::Status { resources, .. } => {
+                assert_eq!(resources[0].active_leases.len(), 1);
+                assert_eq!(resources[0].active_leases[0].owner, "lane-2");
+                assert_eq!(
+                    resources[0].active_leases[0].pool.as_deref(),
+                    Some("workers")
+                );
+            }
+            other => panic!("expected slot-b promoted, got {other:?}"),
+        }
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watchdog_on_postcondition_fail_stall_hooks_next_counter_and_operator_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let post_fail_log = dir.path().join("postfail.log");
+        let stall_log = dir.path().join("stall.log");
+
+        let cfg = GovernorConfig::from_toml_str(&format!(
+            r#"
+            [daemon]
+            sweep_interval_ms = 50
+            require_operator_for_admin = true
+
+            [resources.db.hooks]
+            postcondition = "echo 'dirty db' >&2; exit 1"
+            on_postcondition_fail = "printf '%s:%s' \"$GOVERNOR_EVENT\" \"$GOVERNOR_DIRTY_REASON\" > '{}'"
+
+            [resources.gpu]
+            idle_warn_after = "1s"
+            [resources.gpu.hooks]
+            stall_check = "echo 'gpu idle 0%' >&2; exit 1"
+            on_stall = "printf '%s:%s\n' \"$GOVERNOR_FENCE\" \"$GOVERNOR_DIRTY_REASON\" >> '{}'"
+            "#,
+            post_fail_log.display(),
+            stall_log.display()
+        ))
+        .unwrap();
+
+        let daemon = DaemonServer::start_background(cfg, paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        // NextCounter works for Worker role and is monotonic across calls.
+        assert!(matches!(
+            client
+                .request(&RpcRequest::NextCounter {
+                    name: "ports".into(),
+                    count: 3,
+                })
+                .await
+                .unwrap(),
+            RpcResponse::CounterAllocated {
+                start: 1,
+                end: 3,
+                count: 3,
+                ..
+            }
+        ));
+
+        // require_operator_for_admin = true blocks ClearDirty over UDS!
+        assert!(matches!(
+            client
+                .request(&RpcRequest::ClearDirty {
+                    resource: "db".into(),
+                })
+                .await
+                .unwrap(),
+            RpcResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+
+        // Postcondition failure fires on_postcondition_fail hook.
+        let db_lease = match client
+            .request(&base_acquire("db", "w1", LeaseMode::Exclusive))
+            .await
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        let rel = client
+            .request(&RpcRequest::Release {
+                resource: "db".into(),
+                lease_id: db_lease.lease_id,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rel,
+            RpcResponse::Error { ref code, .. } if code == "postcondition_failed"
+        ));
+        daemon.wait_hooks_idle().await;
+        let pf = fs::read_to_string(&post_fail_log).unwrap();
+        assert!(pf.starts_with("on_postcondition_fail:dirty db"));
+
+        // Acquire gpu and wait past 1s idle_warn_after -> stall_check fails -> on_stall fires once.
+        let _gpu_lease = match client
+            .request(&base_acquire("gpu", "w2", LeaseMode::Exclusive))
+            .await
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        daemon.wait_hooks_idle().await;
+        let stall_lines: Vec<String> = fs::read_to_string(&stall_log)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(stall_lines.len(), 1);
+        assert!(stall_lines[0].contains("1:gpu idle 0%"));
 
         daemon.shutdown().await.unwrap();
     }

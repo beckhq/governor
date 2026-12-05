@@ -5,7 +5,10 @@ pub mod protocol;
 pub mod secret;
 
 pub use clock::{Clock, FakeClock, SystemClock};
-pub use config::{DaemonConfig, GovernorConfig, HooksConfig, ResourceConfig};
+pub use config::{
+    AuthConfig, AuthTokenConfig, DaemonConfig, GovernorConfig, HooksConfig, HttpConfig, PoolConfig,
+    PoolStrategy, ResourceConfig,
+};
 pub use duration::{format_duration_compact, parse_duration_secs};
 pub use protocol::{RpcRequest, RpcResponse};
 pub use secret::SecretString;
@@ -53,6 +56,25 @@ impl fmt::Display for FenceToken {
     }
 }
 
+/// Authorization role for RPC and HTTP callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerRole {
+    Read,
+    Worker,
+    Operator,
+}
+
+impl fmt::Display for CallerRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read => f.write_str("read"),
+            Self::Worker => f.write_str("worker"),
+            Self::Operator => f.write_str("operator"),
+        }
+    }
+}
+
 /// Recorded POSIX process group identity anchored to host boot time and process start time
 /// so stale PGIDs are never reaped after PID reuse or machine reboot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +84,8 @@ pub struct TrackedPgid {
     pub boot_time_secs: Option<u64>,
     #[serde(default)]
     pub start_time_us: Option<u64>,
+    #[serde(default)]
+    pub host_id: Option<String>,
 }
 
 /// An active lease held by a logical owner.
@@ -86,6 +110,16 @@ pub struct Lease {
     pub invocation_id: Option<String>,
     #[serde(default)]
     pub meta: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pool: Option<String>,
+    #[serde(default)]
+    pub resource_meta: BTreeMap<String, String>,
+    #[serde(default)]
+    pub last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub stall_warned: bool,
+    #[serde(default)]
+    pub actor_token_id: Option<String>,
 }
 
 /// A queued waiter waiting for a resource lease.
@@ -108,6 +142,8 @@ pub struct Waiter {
     pub transient: bool,
     #[serde(default)]
     pub meta: BTreeMap<String, String>,
+    #[serde(default)]
+    pub actor_token_id: Option<String>,
 }
 
 /// Lifecycle state of a single arbitrated resource.
@@ -142,6 +178,21 @@ pub struct ResourceSnapshot {
     pub dirty_reason: Option<String>,
     pub active_leases: Vec<Lease>,
     pub queue: Vec<Waiter>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
+}
+
+/// Serializable point-in-time snapshot of a named resource pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolSnapshot {
+    pub pool: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub strategy: PoolStrategy,
+    pub members: Vec<String>,
+    pub queue: Vec<Waiter>,
 }
 
 /// Append-only audit event kind recorded in `audit.jsonl`.
@@ -163,6 +214,9 @@ pub enum AuditEventKind {
     Reordered,
     DirtyCleared,
     HookFailed,
+    ConfigReloaded,
+    StallDetected,
+    CounterAllocated,
 }
 
 /// Structured audit log record.
@@ -175,6 +229,8 @@ pub struct AuditEvent {
     pub lease_id: Option<String>,
     pub fence: Option<FenceToken>,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_token_id: Option<String>,
 }
 
 /// Sanitizes a user metadata key into a valid `GOVERNOR_META_<KEY>` suffix.
@@ -244,6 +300,18 @@ pub enum GovernorError {
     DuplicateMetaKey(String),
     #[error("fence token counter exhausted on resource `{0}`")]
     FenceExhausted(String),
+    #[error("all members of pool `{0}` are dirty")]
+    PoolAllMembersDirty(String),
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
+    #[error("counter name cannot be empty")]
+    EmptyCounterName,
+    #[error("invalid counter allocation count: {0} (must be >= 1)")]
+    InvalidCounterCount(u64),
+    #[error("monotonic counter `{0}` overflowed u64::MAX")]
+    CounterOverflow(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
 }
 
 #[cfg(test)]

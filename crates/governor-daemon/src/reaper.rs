@@ -8,6 +8,7 @@ pub struct ReapResult {
     pub rejected_unsafe: bool,
     pub rejected_stale_identity: bool,
     pub rejected_unverifiable_identity: bool,
+    pub skipped_remote_host: bool,
     pub already_exited: bool,
     pub sent_sigterm: bool,
     pub sent_sigkill: bool,
@@ -128,10 +129,16 @@ pub fn process_start_time_us(pid: i32) -> Option<u64> {
 
 /// Captures a `TrackedPgid` anchored to the host's boot time and the process leader's start time.
 pub fn capture_tracked_pgid(pgid: i32) -> TrackedPgid {
+    capture_tracked_pgid_with_host(pgid, None)
+}
+
+/// Captures a `TrackedPgid` anchored to boot time, leader start time, and optional host ID.
+pub fn capture_tracked_pgid_with_host(pgid: i32, host_id: Option<String>) -> TrackedPgid {
     TrackedPgid {
         pgid,
         boot_time_secs: current_boot_time_secs(),
         start_time_us: process_start_time_us(pgid),
+        host_id,
     }
 }
 
@@ -144,6 +151,36 @@ pub fn validate_pgid_attachment(
     boot_time_secs: Option<u64>,
     start_time_us: Option<u64>,
 ) -> Result<TrackedPgid, String> {
+    validate_pgid_attachment_for_host(pgid, boot_time_secs, start_time_us, None, None)
+}
+
+/// Validates a client-supplied PGID attachment with host-awareness:
+/// - If `client_host_id` is present and differs from `local_host_id`, records the remote host's
+///   PGID metadata without probing local `/proc` (the hub will NEVER signal a remote host's PGID).
+/// - Otherwise enforces strict local boot-time and exact leader start-time verification.
+pub fn validate_pgid_attachment_for_host(
+    pgid: i32,
+    boot_time_secs: Option<u64>,
+    start_time_us: Option<u64>,
+    client_host_id: Option<String>,
+    local_host_id: Option<&str>,
+) -> Result<TrackedPgid, String> {
+    let is_remote = match (&client_host_id, local_host_id) {
+        (Some(ch), Some(lh)) => ch != lh,
+        _ => false,
+    };
+    if is_remote {
+        if pgid <= 1 {
+            return Err(format!("unsafe target PGID `{pgid}`"));
+        }
+        return Ok(TrackedPgid {
+            pgid,
+            boot_time_secs,
+            start_time_us,
+            host_id: client_host_id,
+        });
+    }
+
     if !is_safe_target_pgid(pgid) {
         return Err(format!("unsafe target PGID `{pgid}`"));
     }
@@ -169,6 +206,7 @@ pub fn validate_pgid_attachment(
         pgid,
         boot_time_secs: Some(boot_time_secs.unwrap_or(now_boot)),
         start_time_us: Some(start_time_us.unwrap_or(live_start)),
+        host_id: client_host_id.or_else(|| local_host_id.map(str::to_string)),
     })
 }
 
@@ -226,13 +264,40 @@ fn verify_tracked_identity(tracked: &TrackedPgid) -> IdentityVerdict {
 ///
 /// Refuses to signal stale post-reboot, PID-reused, or unverifiable (unanchored/leaderless) PGIDs.
 pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapResult {
+    reap_tracked_pgid_for_host(tracked, grace, None).await
+}
+
+/// Host-aware variant of [`reap_tracked_pgid`]: never signals a PGID tagged with a different
+/// `host_id` than `local_host_id` (marking `skipped_remote_host = true` instead).
+pub async fn reap_tracked_pgid_for_host(
+    tracked: &TrackedPgid,
+    grace: Duration,
+    local_host_id: Option<&str>,
+) -> ReapResult {
     let pgid = tracked.pgid;
+    if let (Some(tracked_host), Some(local_host)) = (tracked.host_id.as_deref(), local_host_id)
+        && tracked_host != local_host
+    {
+        return ReapResult {
+            pgid,
+            rejected_unsafe: false,
+            rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
+            skipped_remote_host: true,
+            already_exited: true,
+            sent_sigterm: false,
+            sent_sigkill: false,
+            still_alive: false,
+        };
+    }
+
     if !is_safe_target_pgid(pgid) {
         return ReapResult {
             pgid,
             rejected_unsafe: true,
             rejected_stale_identity: false,
             rejected_unverifiable_identity: false,
+            skipped_remote_host: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -247,6 +312,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                 rejected_unsafe: false,
                 rejected_stale_identity: true,
                 rejected_unverifiable_identity: false,
+                skipped_remote_host: false,
                 already_exited: true,
                 sent_sigterm: false,
                 sent_sigkill: false,
@@ -260,6 +326,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                     rejected_unsafe: false,
                     rejected_stale_identity: false,
                     rejected_unverifiable_identity: false,
+                    skipped_remote_host: false,
                     already_exited: true,
                     sent_sigterm: false,
                     sent_sigkill: false,
@@ -271,6 +338,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                 rejected_unsafe: false,
                 rejected_stale_identity: false,
                 rejected_unverifiable_identity: true,
+                skipped_remote_host: false,
                 already_exited: false,
                 sent_sigterm: false,
                 sent_sigkill: false,
@@ -286,6 +354,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
             rejected_unsafe: false,
             rejected_stale_identity: false,
             rejected_unverifiable_identity: false,
+            skipped_remote_host: false,
             already_exited: true,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -305,6 +374,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                     rejected_unsafe: false,
                     rejected_stale_identity: false,
                     rejected_unverifiable_identity: false,
+                    skipped_remote_host: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: false,
@@ -320,6 +390,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                 rejected_unsafe: false,
                 rejected_stale_identity: false,
                 rejected_unverifiable_identity: false,
+                skipped_remote_host: false,
                 already_exited: false,
                 sent_sigterm: true,
                 sent_sigkill: false,
@@ -336,6 +407,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                     rejected_unsafe: false,
                     rejected_stale_identity: true,
                     rejected_unverifiable_identity: false,
+                    skipped_remote_host: false,
                     already_exited: true,
                     sent_sigterm: true,
                     sent_sigkill: false,
@@ -349,6 +421,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                         rejected_unsafe: false,
                         rejected_stale_identity: false,
                         rejected_unverifiable_identity: false,
+                        skipped_remote_host: false,
                         already_exited: false,
                         sent_sigterm: true,
                         sent_sigkill: false,
@@ -360,6 +433,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                     rejected_unsafe: false,
                     rejected_stale_identity: false,
                     rejected_unverifiable_identity: true,
+                    skipped_remote_host: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: false,
@@ -379,6 +453,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
                     rejected_unsafe: false,
                     rejected_stale_identity: false,
                     rejected_unverifiable_identity: false,
+                    skipped_remote_host: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: true,
@@ -393,6 +468,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
             rejected_unsafe: false,
             rejected_stale_identity: false,
             rejected_unverifiable_identity: false,
+            skipped_remote_host: false,
             already_exited: false,
             sent_sigterm: true,
             sent_sigkill: true,
@@ -408,6 +484,7 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
             rejected_unsafe: true,
             rejected_stale_identity: false,
             rejected_unverifiable_identity: false,
+            skipped_remote_host: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -427,6 +504,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             rejected_unsafe: true,
             rejected_stale_identity: false,
             rejected_unverifiable_identity: false,
+            skipped_remote_host: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -440,6 +518,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             rejected_unsafe: false,
             rejected_stale_identity: false,
             rejected_unverifiable_identity: false,
+            skipped_remote_host: false,
             already_exited: true,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -459,6 +538,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
                     rejected_unsafe: false,
                     rejected_stale_identity: false,
                     rejected_unverifiable_identity: false,
+                    skipped_remote_host: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: false,
@@ -474,6 +554,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
                 rejected_unsafe: false,
                 rejected_stale_identity: false,
                 rejected_unverifiable_identity: false,
+                skipped_remote_host: false,
                 already_exited: false,
                 sent_sigterm: true,
                 sent_sigkill: false,
@@ -491,6 +572,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
                     rejected_unsafe: false,
                     rejected_stale_identity: false,
                     rejected_unverifiable_identity: false,
+                    skipped_remote_host: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: true,
@@ -505,6 +587,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             rejected_unsafe: false,
             rejected_stale_identity: false,
             rejected_unverifiable_identity: false,
+            skipped_remote_host: false,
             already_exited: false,
             sent_sigterm: true,
             sent_sigkill: true,
@@ -520,6 +603,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             rejected_unsafe: true,
             rejected_stale_identity: false,
             rejected_unverifiable_identity: false,
+            skipped_remote_host: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -530,9 +614,18 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
 
 /// Reaps every tracked PGID using the configured grace period.
 pub async fn reap_tracked_pgids(pgids: &[TrackedPgid], grace: Duration) -> Vec<ReapResult> {
+    reap_tracked_pgids_for_host(pgids, grace, None).await
+}
+
+/// Host-aware variant of [`reap_tracked_pgids`]: skips any PGID belonging to a different host.
+pub async fn reap_tracked_pgids_for_host(
+    pgids: &[TrackedPgid],
+    grace: Duration,
+    local_host_id: Option<&str>,
+) -> Vec<ReapResult> {
     let mut results = Vec::with_capacity(pgids.len());
     for tracked in pgids {
-        results.push(reap_tracked_pgid(tracked, grace).await);
+        results.push(reap_tracked_pgid_for_host(tracked, grace, local_host_id).await);
     }
     results
 }
@@ -574,10 +667,29 @@ mod tests {
             pgid: 999_999,
             boot_time_secs: Some(1_000_000), // definitely not current host boot time
             start_time_us: Some(12345),
+            host_id: None,
         };
         let res = reap_tracked_pgid(&stale, Duration::from_millis(10)).await;
         assert!(res.rejected_stale_identity);
         assert!(!res.sent_sigterm);
+    }
+
+    #[tokio::test]
+    async fn skips_remote_host_pgid_without_signalling_or_quarantining() {
+        let remote = TrackedPgid {
+            pgid: 4242,
+            boot_time_secs: Some(12345),
+            start_time_us: Some(67890),
+            host_id: Some("worker-host-b".to_string()),
+        };
+        let res =
+            reap_tracked_pgid_for_host(&remote, Duration::from_millis(10), Some("hub-host-a"))
+                .await;
+        assert!(res.skipped_remote_host);
+        assert!(!res.sent_sigterm);
+        assert!(!res.still_alive);
+        assert!(!res.rejected_unverifiable_identity);
+        assert!(!res.rejected_unsafe);
     }
 
     #[test]
@@ -586,6 +698,7 @@ mod tests {
             pgid: 999_999,
             boot_time_secs: None,
             start_time_us: None,
+            host_id: None,
         };
         assert_eq!(
             verify_tracked_identity(&missing),
@@ -596,6 +709,7 @@ mod tests {
             pgid: 999_999,
             boot_time_secs: current_boot_time_secs(),
             start_time_us: None,
+            host_id: None,
         };
         assert_eq!(
             verify_tracked_identity(&partial),
@@ -606,6 +720,7 @@ mod tests {
             pgid: 999_999,
             boot_time_secs: Some(1_000_000),
             start_time_us: Some(12345),
+            host_id: None,
         };
         assert_eq!(verify_tracked_identity(&wrong_boot), IdentityVerdict::Stale);
     }
@@ -636,6 +751,7 @@ mod tests {
             pgid,
             boot_time_secs: None,
             start_time_us: None,
+            host_id: None,
         };
         let res_unanchored = reap_tracked_pgid(&unanchored, Duration::from_millis(10)).await;
         assert!(res_unanchored.rejected_unverifiable_identity);
@@ -647,6 +763,7 @@ mod tests {
             pgid,
             boot_time_secs: real.boot_time_secs,
             start_time_us: real.start_time_us.map(|t| t.saturating_add(1)),
+            host_id: None,
         };
         let res_drifted = reap_tracked_pgid(&drifted, Duration::from_millis(10)).await;
         assert!(res_drifted.rejected_stale_identity);

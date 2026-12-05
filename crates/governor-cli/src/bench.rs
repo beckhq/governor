@@ -378,7 +378,7 @@ async fn run_guarded_phase(
         })
         .await
     {
-        Ok(RpcResponse::Status { resources }) => {
+        Ok(RpcResponse::Status { resources, .. }) => {
             resources.first().map(|r| r.last_fence.0).unwrap_or(0)
         }
         _ => 0,

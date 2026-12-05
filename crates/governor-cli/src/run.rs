@@ -1,6 +1,10 @@
 use chrono::{DateTime, Utc};
-use governor_core::{GovernorConfig, LeaseMode, RpcRequest, RpcResponse, TrackedPgid};
-use governor_daemon::{DaemonClient, ReapResult, capture_tracked_pgid, reap_tracked_pgid};
+use governor_core::{
+    GovernorConfig, LeaseMode, RpcRequest, RpcResponse, TrackedPgid, validate_meta_keys,
+};
+use governor_daemon::{
+    DaemonClient, ReapResult, capture_tracked_pgid_with_host, reap_tracked_pgid, resolve_host_id,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
@@ -176,6 +180,13 @@ pub async fn execute_run(
     let mut sig_listener = SignalListener::install();
 
     let mut child_cmd = Command::new(program);
+    for (k, _) in std::env::vars_os() {
+        if let Some(s) = k.to_str()
+            && (s.starts_with("GOVERNOR_RESOURCE_META_") || s == "GOVERNOR_POOL")
+        {
+            child_cmd.env_remove(s);
+        }
+    }
     child_cmd
         .args(args)
         .env("GOVERNOR_RESOURCE", &lease.resource)
@@ -183,6 +194,14 @@ pub async fn execute_run(
         .env("GOVERNOR_FENCE", lease.fence.to_string())
         .env("GOVERNOR_OWNER", &lease.owner)
         .env("GOVERNOR_MODE", lease.mode.to_string());
+    if let Some(pool) = &lease.pool {
+        child_cmd.env("GOVERNOR_POOL", pool);
+    }
+    if let Ok(pairs) = validate_meta_keys(&lease.resource_meta) {
+        for (clean_key, val) in pairs {
+            child_cmd.env(format!("GOVERNOR_RESOURCE_META_{clean_key}"), val);
+        }
+    }
 
     #[cfg(unix)]
     {
@@ -216,7 +235,10 @@ pub async fn execute_run(
         }
     };
 
-    let tracked_pgid: Option<TrackedPgid> = child.id().map(|pid| capture_tracked_pgid(pid as i32));
+    let local_host_id = resolve_host_id(config);
+    let tracked_pgid: Option<TrackedPgid> = child
+        .id()
+        .map(|pid| capture_tracked_pgid_with_host(pid as i32, Some(local_host_id.clone())));
     if let Some(tracked) = &tracked_pgid {
         let rem = remaining_until(initial_deadline);
         let attach_deadline_sleep = tokio::time::sleep(rem);
@@ -228,6 +250,7 @@ pub async fn execute_run(
             pgid: tracked.pgid,
             boot_time_secs: tracked.boot_time_secs,
             start_time_us: tracked.start_time_us,
+            host_id: tracked.host_id.clone(),
         };
 
         let attach_err = tokio::select! {

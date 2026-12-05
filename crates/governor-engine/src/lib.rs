@@ -1,13 +1,14 @@
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use governor_core::{
     AuditEvent, AuditEventKind, Clock, FenceToken, GovernorConfig, GovernorError, Lease, LeaseMode,
-    MAX_SUPPORTED_TTL_SECS, ResourceSnapshot, ResourceStatusKind, TrackedPgid, Waiter,
-    validate_meta_keys,
+    MAX_SUPPORTED_TTL_SECS, PoolSnapshot, PoolStrategy, ResourceSnapshot, ResourceStatusKind,
+    TrackedPgid, Waiter, validate_meta_keys,
 };
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 
-/// Request parameters for acquiring or enqueueing a resource lease.
+/// Request parameters for acquiring or enqueueing a resource or pool lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcquireRequest {
     pub resource: String,
@@ -25,6 +26,8 @@ pub struct AcquireRequest {
     /// When true (blocking `wait: true` client), waiter is removed durably on daemon shutdown.
     pub transient: bool,
     pub meta: BTreeMap<String, String>,
+    /// Optional authenticated caller token ID (for audit attribution and Worker own-cancel checks).
+    pub actor_token_id: Option<String>,
 }
 
 /// Result of an `acquire_or_enqueue` call.
@@ -34,6 +37,20 @@ pub enum AcquireOutcome {
     Granted { lease: Lease, freshly_minted: bool },
     Queued { position: usize, waiter: Waiter },
     Busy { queue_len: usize },
+}
+
+/// Origin queue of a promotable waiter on a resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaiterSource {
+    Direct,
+    Pool(String),
+}
+
+/// Next eligible waiter selected by strict `(priority DESC, enqueued_at ASC)` arbitration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotableCandidate {
+    pub source: WaiterSource,
+    pub waiter: Waiter,
 }
 
 /// Persisted PGID cleanup obligation for an expired or cancelled lease.
@@ -62,6 +79,12 @@ pub struct ResourcePolicy {
     /// unverified dirty state.
     #[serde(default)]
     pub quarantine_on_expire: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
+    #[serde(default)]
+    pub idle_warn_after_secs: Option<u64>,
 }
 
 impl Default for ResourcePolicy {
@@ -70,8 +93,54 @@ impl Default for ResourcePolicy {
             max_ttl_secs: 3600,
             max_shared_readers: None,
             quarantine_on_expire: false,
+            description: None,
+            meta: BTreeMap::new(),
+            idle_warn_after_secs: None,
         }
     }
+}
+
+/// Serializable pool policy derived from `[pools.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolPolicy {
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub strategy: PoolStrategy,
+    #[serde(default = "default_max_ttl")]
+    pub max_ttl_secs: u64,
+    #[serde(default)]
+    pub max_shared_readers: Option<usize>,
+}
+
+fn default_max_ttl() -> u64 {
+    3600
+}
+
+impl Default for PoolPolicy {
+    fn default() -> Self {
+        Self {
+            description: None,
+            members: Vec::new(),
+            strategy: PoolStrategy::Order,
+            max_ttl_secs: default_max_ttl(),
+            max_shared_readers: None,
+        }
+    }
+}
+
+/// Durable snapshot of a single named resource pool.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedPool {
+    pub queue: VecDeque<Waiter>,
+    #[serde(default)]
+    pub rr_cursor: usize,
+    #[serde(default)]
+    pub last_granted_member_at: BTreeMap<String, DateTime<Utc>>,
+    #[serde(default)]
+    pub policy: PoolPolicy,
 }
 
 /// Durable snapshot of a single resource state (serialized atomically by the daemon).
@@ -103,9 +172,14 @@ impl Default for PersistedResource {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineState {
     pub resources: BTreeMap<String, PersistedResource>,
+    #[serde(default)]
+    pub pools: BTreeMap<String, PersistedPool>,
+    #[serde(default)]
+    pub counters: BTreeMap<String, u64>,
 }
 
-/// Pure, deterministic RW-lock queue, TTL lease, and monotonic fencing engine.
+/// Pure, deterministic RW-lock queue, TTL lease, pool arbitration, stall tracking,
+/// monotonic counter, and monotonic fencing engine.
 ///
 /// Performs zero I/O; callers persist `EngineState` and dispatch hooks/reaping externally.
 pub struct Engine<C: Clock> {
@@ -147,6 +221,18 @@ impl<C: Clock> Engine<C> {
         &self.events
     }
 
+    /// Stamps `actor_token_id` on all buffered audit events created since `from_index`.
+    pub fn tag_pending_events_actor(&mut self, from_index: usize, token_id: Option<&str>) {
+        let Some(tid) = token_id else {
+            return;
+        };
+        for ev in self.events.iter_mut().skip(from_index) {
+            if ev.actor_token_id.is_none() {
+                ev.actor_token_id = Some(tid.to_string());
+            }
+        }
+    }
+
     /// Clears buffered audit events after durable persistence succeeds.
     pub fn clear_events(&mut self) {
         self.events.clear();
@@ -161,49 +247,145 @@ impl<C: Clock> Engine<C> {
         entry.policy = policy;
     }
 
-    /// Recomputes effective resource policies for EVERY persisted and configured resource
-    /// from `config`, while preserving persisted fence counters, active leases, queues,
-    /// pending reap obligations, and dirty states.
+    /// Recomputes effective resource and pool policies for EVERY persisted and configured
+    /// resource/pool from `config`, while preserving persisted fence counters, active leases,
+    /// queues, pool cursors/LRU timestamps, counters, pending reap obligations, and dirty states.
     pub fn apply_config(&mut self, config: &GovernorConfig) {
         let global_max = config.daemon.max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
         self.default_max_ttl_secs = global_max;
 
-        // First update every already-persisted resource (including implicit or removed entries).
-        for (name, entry) in &mut self.state.resources {
-            if let Some(rcfg) = config.resources.get(name) {
-                entry.policy = ResourcePolicy {
-                    max_ttl_secs: rcfg
-                        .max_ttl_secs
-                        .unwrap_or(global_max)
-                        .min(MAX_SUPPORTED_TTL_SECS),
-                    max_shared_readers: rcfg.max_shared_readers,
-                    quarantine_on_expire: rcfg.effective_quarantine_on_expire(),
-                };
-            } else {
-                entry.policy = ResourcePolicy {
-                    max_ttl_secs: global_max,
-                    max_shared_readers: None,
-                    quarantine_on_expire: false,
-                };
-            }
+        // Collect all known resource names: persisted + configured + declared pool members.
+        let mut all_resources: std::collections::BTreeSet<String> =
+            self.state.resources.keys().cloned().collect();
+        all_resources.extend(config.resources.keys().cloned());
+        for pool in config.pools.values() {
+            all_resources.extend(pool.members.iter().cloned());
         }
 
-        // Then ensure every configured resource exists in state.
-        for (name, rcfg) in &config.resources {
+        for name in all_resources {
             let policy = ResourcePolicy {
-                max_ttl_secs: rcfg
+                max_ttl_secs: config
+                    .effective_max_ttl_secs(&name)
+                    .min(MAX_SUPPORTED_TTL_SECS),
+                max_shared_readers: config.effective_max_shared_readers(&name),
+                quarantine_on_expire: config.effective_quarantine_on_expire(&name),
+                description: config
+                    .resources
+                    .get(&name)
+                    .and_then(|r| r.description.clone()),
+                meta: config.resource_meta(&name),
+                idle_warn_after_secs: config.effective_idle_warn_after_secs(&name),
+            };
+            self.set_policy(name, policy);
+        }
+
+        // Update configured pools while preserving queue/cursor/LRU history.
+        for (pool_name, pcfg) in &config.pools {
+            let entry = self.state.pools.entry(pool_name.clone()).or_default();
+            entry.policy = PoolPolicy {
+                description: pcfg.description.clone(),
+                members: pcfg.members.clone(),
+                strategy: pcfg.strategy,
+                max_ttl_secs: pcfg
                     .max_ttl_secs
                     .unwrap_or(global_max)
                     .min(MAX_SUPPORTED_TTL_SECS),
-                max_shared_readers: rcfg.max_shared_readers,
-                quarantine_on_expire: rcfg.effective_quarantine_on_expire(),
+                max_shared_readers: pcfg.max_shared_readers,
             };
-            self.set_policy(name.clone(), policy);
+            if !entry.policy.members.is_empty() {
+                entry.rr_cursor %= entry.policy.members.len();
+            } else {
+                entry.rr_cursor = 0;
+            }
+        }
+
+        // Handle pools removed from config: drop empty ones, clear members on any with queued waiters.
+        let removed_pools: Vec<String> = self
+            .state
+            .pools
+            .keys()
+            .filter(|name| !config.pools.contains_key(*name))
+            .cloned()
+            .collect();
+        for name in removed_pools {
+            if self
+                .state
+                .pools
+                .get(&name)
+                .is_some_and(|p| p.queue.is_empty())
+            {
+                self.state.pools.remove(&name);
+            } else if let Some(p) = self.state.pools.get_mut(&name) {
+                p.policy.members.clear();
+                p.rr_cursor = 0;
+            }
         }
     }
 
-    /// Returns whether an incoming request would mint a fresh lease immediately (rather than
-    /// queueing, failing busy, or returning an idempotent existing lease/waiter).
+    /// Returns true if `name` is an active configured pool.
+    pub fn is_pool(&self, name: &str) -> bool {
+        self.state
+            .pools
+            .get(name)
+            .is_some_and(|p| !p.policy.members.is_empty())
+    }
+
+    /// Returns declared members of `pool` in declaration order.
+    pub fn pool_members(&self, pool: &str) -> Vec<String> {
+        self.state
+            .pools
+            .get(pool)
+            .map(|p| p.policy.members.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns all pool names containing `resource` in canonical sorted order.
+    pub fn pools_for_member(&self, resource: &str) -> Vec<String> {
+        self.state
+            .pools
+            .iter()
+            .filter(|(_, p)| p.policy.members.iter().any(|m| m == resource))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Returns the members of `pool` ordered according to its configured `PoolStrategy`.
+    pub fn pool_ordered_members(&self, pool: &str) -> Vec<String> {
+        let Some(p) = self.state.pools.get(pool) else {
+            return Vec::new();
+        };
+        let members = &p.policy.members;
+        if members.is_empty() {
+            return Vec::new();
+        }
+        match p.policy.strategy {
+            PoolStrategy::Order => members.clone(),
+            PoolStrategy::RoundRobin => {
+                let start = p.rr_cursor % members.len();
+                let mut out = Vec::with_capacity(members.len());
+                out.extend_from_slice(&members[start..]);
+                out.extend_from_slice(&members[..start]);
+                out
+            }
+            PoolStrategy::LeastRecentlyUsed => {
+                let mut indexed: Vec<(usize, &String)> = members.iter().enumerate().collect();
+                indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+                    let ta = p.last_granted_member_at.get(*a);
+                    let tb = p.last_granted_member_at.get(*b);
+                    match (ta, tb) {
+                        (None, None) => idx_a.cmp(idx_b),
+                        (None, Some(_)) => Ordering::Less,
+                        (Some(_), None) => Ordering::Greater,
+                        (Some(a_ts), Some(b_ts)) => a_ts.cmp(b_ts).then_with(|| idx_a.cmp(idx_b)),
+                    }
+                });
+                indexed.into_iter().map(|(_, m)| m.clone()).collect()
+            }
+        }
+    }
+
+    /// Returns whether an incoming request for a direct resource would mint a fresh lease immediately
+    /// (rather than queueing, failing busy, or returning an idempotent existing lease/waiter).
     pub fn would_grant_fresh(
         &self,
         resource: &str,
@@ -213,8 +395,11 @@ impl<C: Clock> Engine<C> {
         priority: i32,
         max_shared_readers: Option<usize>,
     ) -> bool {
+        if self.is_pool(resource) {
+            return false;
+        }
         let Some(entry) = self.state.resources.get(resource) else {
-            return true;
+            return !self.blocked_by_containing_pools(resource, priority);
         };
         if entry.dirty_reason.is_some() || !entry.pending_reap.is_empty() {
             return false;
@@ -233,7 +418,92 @@ impl<C: Clock> Engine<C> {
         {
             return false;
         }
+        if self.blocked_by_containing_pools(resource, priority) {
+            return false;
+        }
         can_grant_immediately(entry, mode, priority, max_shared_readers)
+    }
+
+    /// Returns ordered healthy candidate members of `pool` that can immediately mint a fresh lease
+    /// for `req`. Returns `Ok(Vec::new())` if caller is already idempotently active/queued or if
+    /// all healthy members are currently busy. Returns `Err(PoolAllMembersDirty)` if every member
+    /// is `Dirty`.
+    pub fn pool_candidate_members_for_fresh_grant(
+        &self,
+        req: &AcquireRequest,
+    ) -> Result<Vec<String>, GovernorError> {
+        self.validate_acquire_request(req)?;
+        let Some(pool) = self.state.pools.get(&req.resource) else {
+            return Ok(Vec::new());
+        };
+        if pool.policy.members.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pool-wide idempotency: existing active lease on any member or queued waiter in pool.
+        for member in &pool.policy.members {
+            if let Some(entry) = self.state.resources.get(member)
+                && entry.active_leases.iter().any(|l| {
+                    same_caller(
+                        &l.owner,
+                        l.invocation_id.as_deref(),
+                        &req.owner,
+                        req.invocation_id.as_deref(),
+                    )
+                })
+            {
+                return Ok(Vec::new());
+            }
+        }
+        if pool.queue.iter().any(|w| {
+            same_caller(
+                &w.owner,
+                w.invocation_id.as_deref(),
+                &req.owner,
+                req.invocation_id.as_deref(),
+            )
+        }) {
+            return Ok(Vec::new());
+        }
+
+        let ordered = self.pool_ordered_members(&req.resource);
+        let all_dirty = ordered.iter().all(|m| {
+            self.state
+                .resources
+                .get(m)
+                .is_some_and(|e| e.dirty_reason.is_some())
+        });
+        if all_dirty {
+            return Err(GovernorError::PoolAllMembersDirty(req.resource.clone()));
+        }
+
+        // Do not let a new arrival bypass higher/equal-priority pool waiters.
+        let blocked_by_pool_queue = match req.mode {
+            LeaseMode::Exclusive => pool
+                .queue
+                .front()
+                .is_some_and(|f| req.priority <= f.priority),
+            LeaseMode::Shared => pool.queue.iter().any(|w| w.priority >= req.priority),
+        };
+        if blocked_by_pool_queue {
+            return Ok(Vec::new());
+        }
+
+        let effective_max_shared =
+            merge_optional_min(req.max_shared_readers, pool.policy.max_shared_readers);
+        let mut candidates = Vec::new();
+        for member in ordered {
+            let member_ok = match self.state.resources.get(&member) {
+                Some(entry) => {
+                    can_grant_immediately(entry, req.mode, req.priority, effective_max_shared)
+                }
+                None => true,
+            };
+            if member_ok {
+                candidates.push(member);
+            }
+        }
+        Ok(candidates)
     }
 
     /// Previews the next fencing token that will be minted on `resource` (for precondition env vars).
@@ -249,18 +519,54 @@ impl<C: Clock> Engine<C> {
             .ok_or_else(|| GovernorError::FenceExhausted(resource.to_string()))
     }
 
-    /// Peeks at the waiter currently at the front of `resource`'s queue if it is eligible for promotion.
-    pub fn peek_promotable_waiter(&self, resource: &str) -> Option<Waiter> {
+    /// Peeks at the highest-priority / earliest-enqueued promotable waiter for `resource`,
+    /// arbitrating strictly by `(priority DESC, enqueued_at ASC)` across `resource`'s direct queue
+    /// and every pool queue whose member list contains `resource`.
+    pub fn peek_promotable_candidate(&self, resource: &str) -> Option<PromotableCandidate> {
         let entry = self.state.resources.get(resource)?;
         if entry.dirty_reason.is_some() || !entry.pending_reap.is_empty() {
             return None;
         }
-        let front = entry.queue.front()?;
-        if is_waiter_promotable(entry, front) {
-            Some(front.clone())
-        } else {
-            None
+
+        let mut best: Option<PromotableCandidate> = None;
+
+        if let Some(front) = entry.queue.front()
+            && is_waiter_promotable(entry, front)
+        {
+            best = Some(PromotableCandidate {
+                source: WaiterSource::Direct,
+                waiter: front.clone(),
+            });
         }
+
+        for (pool_name, pool) in &self.state.pools {
+            if !pool.policy.members.iter().any(|m| m == resource) {
+                continue;
+            }
+            let Some(front) = pool.queue.front() else {
+                continue;
+            };
+            if !is_waiter_promotable(entry, front) {
+                continue;
+            }
+            let cand = PromotableCandidate {
+                source: WaiterSource::Pool(pool_name.clone()),
+                waiter: front.clone(),
+            };
+            if best
+                .as_ref()
+                .is_none_or(|cur| compare_candidates(&cand, cur) == Ordering::Less)
+            {
+                best = Some(cand);
+            }
+        }
+
+        best
+    }
+
+    /// Peeks at the waiter currently eligible for promotion on `resource` (direct or via pool).
+    pub fn peek_promotable_waiter(&self, resource: &str) -> Option<Waiter> {
+        self.peek_promotable_candidate(resource).map(|c| c.waiter)
     }
 
     /// Looks up an active lease by `(resource, lease_id)`.
@@ -285,11 +591,54 @@ impl<C: Clock> Engine<C> {
             .cloned()
     }
 
-    /// Returns the current waiter queue for a resource.
-    pub fn queue_for(&self, resource: &str) -> Vec<Waiter> {
+    /// Finds an active lease across all members of `pool` matching `lease_id` and/or `owner`.
+    pub fn find_active_lease_in_pool(
+        &self,
+        pool: &str,
+        lease_id: Option<&str>,
+        owner: Option<&str>,
+    ) -> Option<(String, Lease)> {
+        let p = self.state.pools.get(pool)?;
+        for member in &p.policy.members {
+            if let Some(entry) = self.state.resources.get(member)
+                && let Some(lease) = entry
+                    .active_leases
+                    .iter()
+                    .find(|l| match (lease_id, owner) {
+                        (Some(lid), Some(own)) => l.lease_id == lid && l.owner == own,
+                        (Some(lid), None) => l.lease_id == lid,
+                        (None, Some(own)) => l.owner == own,
+                        (None, None) => false,
+                    })
+            {
+                return Some((member.clone(), lease.clone()));
+            }
+        }
+        None
+    }
+
+    /// Finds a queued waiter matching `owner` on either a pool or direct resource.
+    pub fn find_waiter_by_owner(&self, target: &str, owner: &str) -> Option<Waiter> {
+        if let Some(pool) = self.state.pools.get(target) {
+            return pool.queue.iter().find(|w| w.owner == owner).cloned();
+        }
         self.state
             .resources
-            .get(resource)
+            .get(target)?
+            .queue
+            .iter()
+            .find(|w| w.owner == owner)
+            .cloned()
+    }
+
+    /// Returns the current waiter queue for a resource or pool.
+    pub fn queue_for(&self, target: &str) -> Vec<Waiter> {
+        if let Some(pool) = self.state.pools.get(target) {
+            return pool.queue.iter().cloned().collect();
+        }
+        self.state
+            .resources
+            .get(target)
             .map(|entry| entry.queue.iter().cloned().collect())
             .unwrap_or_default()
     }
@@ -326,14 +675,129 @@ impl<C: Clock> Engine<C> {
             .collect()
     }
 
-    /// Returns all resource names that currently have an immediately promotable head waiter.
+    /// Returns all resource names that currently have an immediately promotable waiter (direct or pool).
     pub fn resources_with_promotable_waiters(&self) -> Vec<String> {
         self.state
             .resources
             .iter()
-            .filter(|(name, _)| self.peek_promotable_waiter(name).is_some())
+            .filter(|(name, _)| self.peek_promotable_candidate(name).is_some())
             .map(|(name, _)| name.clone())
             .collect()
+    }
+
+    /// Returns all active, unexpired leases whose `last_activity_at` has exceeded `idle_warn_after_secs`
+    /// and have not yet fired a stall alert for their current fence.
+    pub fn stall_candidates(&self) -> Vec<(String, Lease)> {
+        let now = self.clock.now();
+        let mut out = Vec::new();
+        for (resource, entry) in &self.state.resources {
+            let Some(threshold_secs) = entry.policy.idle_warn_after_secs else {
+                continue;
+            };
+            if threshold_secs == 0 {
+                continue;
+            }
+            for lease in &entry.active_leases {
+                if lease.stall_warned || lease.expires_at <= now {
+                    continue;
+                }
+                let last_act = lease.last_activity_at.unwrap_or(lease.granted_at);
+                if (now - last_act).num_seconds() >= threshold_secs as i64 {
+                    out.push((resource.clone(), lease.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Resets `last_activity_at` to `now` for an active lease (e.g. when `stall_check` exits `0`).
+    pub fn touch_lease_activity(&mut self, resource: &str, lease_id: &str) -> bool {
+        let now = self.clock.now();
+        let Some(entry) = self.state.resources.get_mut(resource) else {
+            return false;
+        };
+        let Some(lease) = entry
+            .active_leases
+            .iter_mut()
+            .find(|l| l.lease_id == lease_id)
+        else {
+            return false;
+        };
+        if lease.expires_at <= now {
+            return false;
+        }
+        lease.last_activity_at = Some(now);
+        true
+    }
+
+    /// Marks an active lease as `stall_warned = true` (at most once per fence) and appends a
+    /// `StallDetected` audit event. Returns `true` iff this call transitioned `stall_warned`
+    /// from `false` to `true`.
+    pub fn mark_lease_stalled(
+        &mut self,
+        resource: &str,
+        lease_id: &str,
+        detail: Option<String>,
+    ) -> bool {
+        let now = self.clock.now();
+        let Some(entry) = self.state.resources.get_mut(resource) else {
+            return false;
+        };
+        let Some(lease) = entry
+            .active_leases
+            .iter_mut()
+            .find(|l| l.lease_id == lease_id)
+        else {
+            return false;
+        };
+        if lease.stall_warned || lease.expires_at <= now {
+            return false;
+        }
+        lease.stall_warned = true;
+        let owner = lease.owner.clone();
+        let lid = lease.lease_id.clone();
+        let fence = lease.fence;
+        self.events.push(AuditEvent {
+            timestamp: now,
+            resource: resource.to_string(),
+            kind: AuditEventKind::StallDetected,
+            owner: Some(owner),
+            lease_id: Some(lid),
+            fence: Some(fence),
+            detail,
+            actor_token_id: None,
+        });
+        true
+    }
+
+    /// Atomically allocates `count` strictly monotonic IDs from named counter `name`,
+    /// returning `(start, end)` inclusive.
+    pub fn next_counter(&mut self, name: &str, count: u64) -> Result<(u64, u64), GovernorError> {
+        if name.trim().is_empty() {
+            return Err(GovernorError::EmptyCounterName);
+        }
+        if count == 0 {
+            return Err(GovernorError::InvalidCounterCount(0));
+        }
+        let prev = *self.state.counters.get(name).unwrap_or(&0);
+        let start = prev
+            .checked_add(1)
+            .ok_or_else(|| GovernorError::CounterOverflow(name.to_string()))?;
+        let end = prev
+            .checked_add(count)
+            .ok_or_else(|| GovernorError::CounterOverflow(name.to_string()))?;
+        self.state.counters.insert(name.to_string(), end);
+        self.events.push(AuditEvent {
+            timestamp: self.clock.now(),
+            resource: name.to_string(),
+            kind: AuditEventKind::CounterAllocated,
+            owner: None,
+            lease_id: None,
+            fence: None,
+            detail: Some(format!("start={start},end={end},count={count}")),
+            actor_token_id: None,
+        });
+        Ok((start, end))
     }
 
     /// Returns all persisted pending PGID reap obligations for a single resource.
@@ -368,6 +832,16 @@ impl<C: Clock> Engine<C> {
             return Err(GovernorError::InvalidMaxShared(0));
         }
         validate_meta_keys(&req.meta)?;
+
+        if let Some(pool) = self.state.pools.get(&req.resource)
+            && !pool.policy.members.is_empty()
+        {
+            let max_ttl = pool.policy.max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
+            if req.ttl_secs == 0 || req.ttl_secs > max_ttl {
+                return Err(GovernorError::InvalidTtl(req.ttl_secs, max_ttl));
+            }
+            return Ok(());
+        }
 
         let max_ttl = self
             .state
@@ -432,19 +906,112 @@ impl<C: Clock> Engine<C> {
                 lease_id: Some(lease_id.to_string()),
                 fence: meta.map(|(_, f)| f),
                 detail: Some(format!("reap_failed_quarantined: {reason}")),
+                actor_token_id: None,
             });
         }
     }
 
+    /// Mints a lease for a pool `req` directly onto a pre-selected `member` (used by the daemon
+    /// after verifying that member's `precondition` hook).
+    pub fn acquire_on_pool_member(
+        &mut self,
+        req: AcquireRequest,
+        member: &str,
+    ) -> Result<AcquireOutcome, GovernorError> {
+        self.validate_acquire_request(&req)?;
+        let now = self.clock.now();
+        let pool_name = req.resource.clone();
+
+        let (member_idx, pool_len, effective_max_shared) = {
+            let pool = self.state.pools.get(&pool_name).ok_or_else(|| {
+                GovernorError::InvalidConfig(format!("unknown pool `{pool_name}`"))
+            })?;
+            let idx = pool
+                .policy
+                .members
+                .iter()
+                .position(|m| m == member)
+                .ok_or_else(|| {
+                    GovernorError::InvalidConfig(format!(
+                        "resource `{member}` is not a member of pool `{pool_name}`"
+                    ))
+                })?;
+            let eff_max =
+                merge_optional_min(req.max_shared_readers, pool.policy.max_shared_readers);
+            (idx, pool.policy.members.len(), eff_max)
+        };
+
+        let default_max_ttl = self.default_max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
+        let entry = self
+            .state
+            .resources
+            .entry(member.to_string())
+            .or_insert_with(|| PersistedResource {
+                policy: ResourcePolicy {
+                    max_ttl_secs: default_max_ttl,
+                    ..ResourcePolicy::default()
+                },
+                ..PersistedResource::default()
+            });
+
+        if !can_grant_immediately(entry, req.mode, req.priority, effective_max_shared) {
+            return self.acquire_or_enqueue(req);
+        }
+
+        let lease = mint_lease(
+            entry,
+            member,
+            Some(pool_name.clone()),
+            req.owner,
+            req.mode,
+            req.ttl_secs,
+            true,
+            req.command,
+            effective_max_shared,
+            req.invocation_id,
+            req.meta,
+            req.actor_token_id.clone(),
+            now,
+        )?;
+
+        if let Some(pool) = self.state.pools.get_mut(&pool_name) {
+            if pool_len > 0 {
+                pool.rr_cursor = (member_idx + 1) % pool_len;
+            }
+            pool.last_granted_member_at.insert(member.to_string(), now);
+        }
+
+        self.events.push(AuditEvent {
+            timestamp: now,
+            resource: member.to_string(),
+            kind: AuditEventKind::Granted,
+            owner: Some(lease.owner.clone()),
+            lease_id: Some(lease.lease_id.clone()),
+            fence: Some(lease.fence),
+            detail: Some(format!("mode={},pool={pool_name}", lease.mode)),
+            actor_token_id: req.actor_token_id,
+        });
+
+        Ok(AcquireOutcome::Granted {
+            lease,
+            freshly_minted: true,
+        })
+    }
+
     /// Acquires a lease immediately when eligible, returns `Busy` when `try_only` is set,
-    /// or inserts the caller into the priority-FIFO queue.
+    /// or inserts the caller into the priority-FIFO queue (resource or pool).
     pub fn acquire_or_enqueue(
         &mut self,
         req: AcquireRequest,
     ) -> Result<AcquireOutcome, GovernorError> {
         self.validate_acquire_request(&req)?;
 
+        if self.is_pool(&req.resource) {
+            return self.acquire_or_enqueue_pool(req);
+        }
+
         let now = self.clock.now();
+        let blocked_by_pools = self.blocked_by_containing_pools(&req.resource, req.priority);
         let default_max_ttl = self.default_max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
         let entry = self
             .state
@@ -511,12 +1078,13 @@ impl<C: Clock> Engine<C> {
         }
 
         // Determine if this request can be granted immediately without starving higher-priority waiters.
-        let can_grant_now =
-            can_grant_immediately(entry, req.mode, req.priority, req.max_shared_readers);
+        let can_grant_now = !blocked_by_pools
+            && can_grant_immediately(entry, req.mode, req.priority, req.max_shared_readers);
         if can_grant_now {
             let lease = mint_lease(
                 entry,
                 &req.resource,
+                None,
                 req.owner,
                 req.mode,
                 req.ttl_secs,
@@ -525,6 +1093,7 @@ impl<C: Clock> Engine<C> {
                 req.max_shared_readers,
                 req.invocation_id,
                 req.meta,
+                req.actor_token_id.clone(),
                 now,
             )?;
             self.events.push(AuditEvent {
@@ -535,6 +1104,7 @@ impl<C: Clock> Engine<C> {
                 lease_id: Some(lease.lease_id.clone()),
                 fence: Some(lease.fence),
                 detail: Some(format!("mode={}", lease.mode)),
+                actor_token_id: req.actor_token_id,
             });
             return Ok(AcquireOutcome::Granted {
                 lease,
@@ -560,6 +1130,7 @@ impl<C: Clock> Engine<C> {
             invocation_id: req.invocation_id,
             transient: req.transient,
             meta: req.meta,
+            actor_token_id: req.actor_token_id.clone(),
         };
         let pos = insert_by_priority(&mut entry.queue, waiter.clone());
         self.events.push(AuditEvent {
@@ -570,10 +1141,136 @@ impl<C: Clock> Engine<C> {
             lease_id: None,
             fence: None,
             detail: Some(format!("mode={},position={pos}", req.mode)),
+            actor_token_id: req.actor_token_id,
         });
         Ok(AcquireOutcome::Queued {
             position: pos,
             waiter,
+        })
+    }
+
+    fn acquire_or_enqueue_pool(
+        &mut self,
+        req: AcquireRequest,
+    ) -> Result<AcquireOutcome, GovernorError> {
+        let now = self.clock.now();
+        let pool_name = req.resource.clone();
+        let ordered_members = self.pool_ordered_members(&pool_name);
+
+        // Pool-wide idempotency: check active leases across all members first.
+        for member in &ordered_members {
+            if let Some(entry) = self.state.resources.get(member)
+                && let Some(existing) = entry.active_leases.iter().find(|l| {
+                    same_caller(
+                        &l.owner,
+                        l.invocation_id.as_deref(),
+                        &req.owner,
+                        req.invocation_id.as_deref(),
+                    )
+                })
+            {
+                if existing.expires_at <= now {
+                    return Err(GovernorError::LeaseExpired(
+                        existing.lease_id.clone(),
+                        member.clone(),
+                    ));
+                }
+                if existing.mode != req.mode {
+                    return Err(GovernorError::ConflictingMode(req.owner, pool_name));
+                }
+                return Ok(AcquireOutcome::Granted {
+                    lease: existing.clone(),
+                    freshly_minted: false,
+                });
+            }
+        }
+
+        // Pool-wide idempotency: check pool queue.
+        if let Some(pool) = self.state.pools.get(&pool_name)
+            && let Some((idx, existing)) = pool.queue.iter().enumerate().find(|(_, w)| {
+                same_caller(
+                    &w.owner,
+                    w.invocation_id.as_deref(),
+                    &req.owner,
+                    req.invocation_id.as_deref(),
+                )
+            })
+        {
+            if existing.mode != req.mode {
+                return Err(GovernorError::ConflictingMode(req.owner, pool_name));
+            }
+            return Ok(AcquireOutcome::Queued {
+                position: idx,
+                waiter: existing.clone(),
+            });
+        }
+
+        // Fail closed if ALL members of the pool are Dirty.
+        let all_dirty = ordered_members.iter().all(|m| {
+            self.state
+                .resources
+                .get(m)
+                .is_some_and(|e| e.dirty_reason.is_some())
+        });
+        if all_dirty {
+            return Err(GovernorError::PoolAllMembersDirty(pool_name));
+        }
+
+        // Check whether an immediate grant is eligible on any healthy member.
+        let candidates = self.pool_candidate_members_for_fresh_grant(&req)?;
+        if let Some(chosen_member) = candidates.first() {
+            return self.acquire_on_pool_member(req, chosen_member);
+        }
+
+        let pool = self
+            .state
+            .pools
+            .get_mut(&pool_name)
+            .expect("pool verified above");
+
+        if req.try_only {
+            return Ok(AcquireOutcome::Busy {
+                queue_len: pool.queue.len(),
+            });
+        }
+
+        let effective_max_shared =
+            merge_optional_min(req.max_shared_readers, pool.policy.max_shared_readers);
+        let waiter = Waiter {
+            resource: pool_name.clone(),
+            owner: req.owner.clone(),
+            mode: req.mode,
+            priority: req.priority,
+            ttl_secs: req.ttl_secs,
+            enqueued_at: now,
+            command: req.command,
+            max_shared_readers: effective_max_shared,
+            invocation_id: req.invocation_id,
+            transient: req.transient,
+            meta: req.meta,
+            actor_token_id: req.actor_token_id.clone(),
+        };
+        let pos = insert_by_priority(&mut pool.queue, waiter.clone());
+        self.events.push(AuditEvent {
+            timestamp: now,
+            resource: pool_name,
+            kind: AuditEventKind::Enqueued,
+            owner: Some(req.owner),
+            lease_id: None,
+            fence: None,
+            detail: Some(format!("mode={},position={pos},scope=pool", req.mode)),
+            actor_token_id: req.actor_token_id,
+        });
+        Ok(AcquireOutcome::Queued {
+            position: pos,
+            waiter,
+        })
+    }
+
+    fn blocked_by_containing_pools(&self, resource: &str, priority: i32) -> bool {
+        self.state.pools.values().any(|pool| {
+            pool.policy.members.iter().any(|m| m == resource)
+                && pool.queue.front().is_some_and(|f| f.priority >= priority)
         })
     }
 
@@ -591,11 +1288,12 @@ impl<C: Clock> Engine<C> {
                 pgid,
                 boot_time_secs: None,
                 start_time_us: None,
+                host_id: None,
             },
         )
     }
 
-    /// Registers a boot/start-time anchored PGID against an active, unexpired lease.
+    /// Registers a boot/start-time/host anchored PGID against an active, unexpired lease.
     pub fn attach_tracked_pgid(
         &mut self,
         resource: &str,
@@ -629,7 +1327,7 @@ impl<C: Clock> Engine<C> {
             if let Some(existing) = lease
                 .tracked_pgids
                 .iter_mut()
-                .find(|t| t.pgid == tracked.pgid)
+                .find(|t| t.pgid == tracked.pgid && t.host_id == tracked.host_id)
             {
                 *existing = tracked;
             } else {
@@ -639,7 +1337,7 @@ impl<C: Clock> Engine<C> {
         Ok(lease.clone())
     }
 
-    /// Renews an active, unexpired lease's TTL.
+    /// Renews an active, unexpired lease's TTL and updates `last_activity_at`.
     pub fn renew(
         &mut self,
         resource: &str,
@@ -672,6 +1370,7 @@ impl<C: Clock> Engine<C> {
         }
 
         lease.expires_at = checked_deadline(now, ttl_secs, max_ttl)?;
+        lease.last_activity_at = Some(now);
         let updated = lease.clone();
         self.events.push(AuditEvent {
             timestamp: now,
@@ -681,6 +1380,7 @@ impl<C: Clock> Engine<C> {
             lease_id: Some(updated.lease_id.clone()),
             fence: Some(updated.fence),
             detail: Some(format!("ttl_secs={ttl_secs}")),
+            actor_token_id: None,
         });
         Ok(updated)
     }
@@ -707,11 +1407,12 @@ impl<C: Clock> Engine<C> {
             lease_id: None,
             fence: Some(fence),
             detail: None,
+            actor_token_id: None,
         });
         valid
     }
 
-    /// Releases an active lease and promotes any newly eligible queued waiters.
+    /// Releases an active lease and promotes any newly eligible queued waiters (direct or pool).
     pub fn release(
         &mut self,
         resource: &str,
@@ -767,6 +1468,7 @@ impl<C: Clock> Engine<C> {
                 lease_id: Some(removed.lease_id.clone()),
                 fence: Some(removed.fence),
                 detail: Some(reason),
+                actor_token_id: None,
             });
             return Ok(removed);
         }
@@ -779,6 +1481,7 @@ impl<C: Clock> Engine<C> {
             lease_id: Some(removed.lease_id.clone()),
             fence: Some(removed.fence),
             detail: None,
+            actor_token_id: None,
         });
 
         Ok(removed)
@@ -827,43 +1530,63 @@ impl<C: Clock> Engine<C> {
             lease_id: Some(removed.lease_id.clone()),
             fence: Some(removed.fence),
             detail: None,
+            actor_token_id: None,
         });
         Ok((removed, reap_targets))
     }
 
-    /// Promotes the front waiter of `resource` ONLY if it still matches `(owner, invocation_id)`
+    /// Promotes the next candidate on `resource` ONLY if it still matches `(source, owner, invocation_id)`
     /// and is eligible, binding a checked `precondition` hook to the exact waiter subsequently granted.
     ///
-    /// Transactional: if minting fails (for example, `FenceExhausted`), the waiter remains queued.
-    pub fn promote_specific_waiter(
+    /// Transactional: if minting fails (for example, `FenceExhausted`), queues and state remain untouched.
+    pub fn promote_specific_candidate(
         &mut self,
         resource: &str,
+        source: &WaiterSource,
         owner: &str,
         invocation_id: Option<&str>,
     ) -> Result<Option<Lease>, GovernorError> {
-        let now = self.clock.now();
-        let Some(entry) = self.state.resources.get_mut(resource) else {
+        let Some(cand) = self.peek_promotable_candidate(resource) else {
             return Ok(None);
         };
-        if entry.dirty_reason.is_some() || !entry.pending_reap.is_empty() {
-            return Ok(None);
-        }
-        let Some(front) = entry.queue.front() else {
-            return Ok(None);
-        };
-        if front.owner != owner || front.invocation_id.as_deref() != invocation_id {
-            return Ok(None);
-        }
-        if !is_waiter_promotable(entry, front) {
+        if &cand.source != source
+            || cand.waiter.owner != owner
+            || cand.waiter.invocation_id.as_deref() != invocation_id
+        {
             return Ok(None);
         }
 
+        let now = self.clock.now();
+        let entry = self
+            .state
+            .resources
+            .get(resource)
+            .expect("resource verified by peek");
         let mut next_entry = entry.clone();
-        let waiter = next_entry.queue.pop_front().expect("front verified");
+
+        let (waiter, pool_opt) = match source {
+            WaiterSource::Direct => {
+                let w = next_entry.queue.pop_front().expect("direct front verified");
+                (w, None)
+            }
+            WaiterSource::Pool(pool_name) => {
+                let w = self
+                    .state
+                    .pools
+                    .get(pool_name)
+                    .and_then(|p| p.queue.front())
+                    .cloned()
+                    .expect("pool front verified");
+                (w, Some(pool_name.clone()))
+            }
+        };
+
         let mode = waiter.mode;
+        let actor_token_id = waiter.actor_token_id.clone();
         let lease = mint_lease(
             &mut next_entry,
             resource,
+            pool_opt.clone(),
             waiter.owner,
             waiter.mode,
             waiter.ttl_secs,
@@ -872,9 +1595,33 @@ impl<C: Clock> Engine<C> {
             waiter.max_shared_readers,
             waiter.invocation_id,
             waiter.meta,
+            actor_token_id.clone(),
             now,
         )?;
-        *entry = next_entry;
+
+        // Commit staged resource + pool mutation now that mint_lease succeeded.
+        *self
+            .state
+            .resources
+            .get_mut(resource)
+            .expect("resource exists") = next_entry;
+        if let Some(pool_name) = &pool_opt
+            && let Some(pool) = self.state.pools.get_mut(pool_name)
+        {
+            let _ = pool.queue.pop_front();
+            if let Some(idx) = pool.policy.members.iter().position(|m| m == resource)
+                && !pool.policy.members.is_empty()
+            {
+                pool.rr_cursor = (idx + 1) % pool.policy.members.len();
+            }
+            pool.last_granted_member_at
+                .insert(resource.to_string(), now);
+        }
+
+        let detail = match &pool_opt {
+            Some(p) => format!("promoted={mode},pool={p}"),
+            None => format!("promoted={mode}"),
+        };
         self.events.push(AuditEvent {
             timestamp: now,
             resource: resource.to_string(),
@@ -882,69 +1629,115 @@ impl<C: Clock> Engine<C> {
             owner: Some(lease.owner.clone()),
             lease_id: Some(lease.lease_id.clone()),
             fence: Some(lease.fence),
-            detail: Some(format!("promoted={mode}")),
+            detail: Some(detail),
+            actor_token_id,
         });
         Ok(Some(lease))
     }
 
-    /// Promotes any currently eligible waiters at the head of `resource`'s queue.
-    pub fn promote_resource(&mut self, resource: &str) -> Result<Vec<Lease>, GovernorError> {
-        let now = self.clock.now();
-        let Some(entry) = self.state.resources.get_mut(resource) else {
-            return Ok(Vec::new());
-        };
-        promote_waiters(entry, resource, now, &mut self.events)
-    }
-
-    /// Removes a queued waiter by `(resource, owner)` and promotes any waiters unblocked by its removal.
-    pub fn cancel_waiter(
-        &mut self,
-        resource: &str,
-        owner: &str,
-    ) -> Result<(Waiter, Vec<Lease>), GovernorError> {
-        let removed = self.cancel_waiter_without_promote(resource, owner, None)?;
-        let promoted = self.promote_resource(resource)?;
-        Ok((removed, promoted))
-    }
-
-    /// Removes a queued waiter matching `(resource, owner, invocation_id)` without promoting yet.
-    pub fn cancel_waiter_without_promote(
+    /// Promotes the front waiter of `resource`'s direct queue ONLY if it still matches `(owner, invocation_id)`.
+    pub fn promote_specific_waiter(
         &mut self,
         resource: &str,
         owner: &str,
         invocation_id: Option<&str>,
+    ) -> Result<Option<Lease>, GovernorError> {
+        self.promote_specific_candidate(resource, &WaiterSource::Direct, owner, invocation_id)
+    }
+
+    /// Promotes all currently eligible waiters for `resource`, arbitrating across `resource`'s
+    /// direct queue and any containing pool queues. Transactional on error (e.g. `FenceExhausted`).
+    pub fn promote_resource(&mut self, resource: &str) -> Result<Vec<Lease>, GovernorError> {
+        let (prev_state, prev_events) = self.snapshot_state();
+        let mut promoted = Vec::new();
+        while let Some(cand) = self.peek_promotable_candidate(resource) {
+            let mode = cand.waiter.mode;
+            match self.promote_specific_candidate(
+                resource,
+                &cand.source,
+                &cand.waiter.owner,
+                cand.waiter.invocation_id.as_deref(),
+            ) {
+                Ok(Some(lease)) => {
+                    promoted.push(lease);
+                    if mode == LeaseMode::Exclusive {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    self.restore_state(prev_state, prev_events);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(promoted)
+    }
+
+    /// Removes a queued waiter by `(target, owner)` (direct resource or pool) and promotes any
+    /// waiters unblocked by its removal.
+    pub fn cancel_waiter(
+        &mut self,
+        target: &str,
+        owner: &str,
+    ) -> Result<(Waiter, Vec<Lease>), GovernorError> {
+        let removed = self.cancel_waiter_without_promote(target, owner, None)?;
+        let promoted = if self.is_pool(target) {
+            let mut all = Vec::new();
+            for member in self.pool_ordered_members(target) {
+                all.extend(self.promote_resource(&member)?);
+            }
+            all
+        } else {
+            self.promote_resource(target)?
+        };
+        Ok((removed, promoted))
+    }
+
+    /// Removes a queued waiter matching `(target, owner, invocation_id)` (direct resource or pool)
+    /// without promoting yet.
+    pub fn cancel_waiter_without_promote(
+        &mut self,
+        target: &str,
+        owner: &str,
+        invocation_id: Option<&str>,
     ) -> Result<Waiter, GovernorError> {
         let now = self.clock.now();
-        let entry = self
-            .state
-            .resources
-            .get_mut(resource)
-            .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), resource.into()))?;
+        let queue = if let Some(pool) = self.state.pools.get_mut(target) {
+            &mut pool.queue
+        } else {
+            let entry = self
+                .state
+                .resources
+                .get_mut(target)
+                .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), target.into()))?;
+            &mut entry.queue
+        };
 
-        let idx = entry
-            .queue
+        let idx = queue
             .iter()
             .position(|w| match invocation_id {
                 Some(inv) => w.owner == owner && w.invocation_id.as_deref() == Some(inv),
                 None => w.owner == owner,
             })
-            .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), resource.into()))?;
+            .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), target.into()))?;
 
-        let removed = entry.queue.remove(idx).expect("index verified above");
+        let removed = queue.remove(idx).expect("index verified above");
         self.events.push(AuditEvent {
             timestamp: now,
-            resource: resource.to_string(),
+            resource: target.to_string(),
             kind: AuditEventKind::Cancelled,
             owner: Some(removed.owner.clone()),
             lease_id: None,
             fence: None,
             detail: Some("scope=waiter".to_string()),
+            actor_token_id: None,
         });
         Ok(removed)
     }
 
-    /// Removes all transient blocking waiters across all resources (used during graceful daemon shutdown
-    /// so departed blocking clients are never granted leases after restart).
+    /// Removes all transient blocking waiters across all resources and pools (used during graceful
+    /// daemon shutdown so departed blocking clients are never granted leases after restart).
     pub fn remove_transient_waiters(&mut self) -> Vec<Waiter> {
         let now = self.clock.now();
         let mut removed = Vec::new();
@@ -960,6 +1753,7 @@ impl<C: Clock> Engine<C> {
                         lease_id: None,
                         fence: None,
                         detail: Some("scope=transient_shutdown".to_string()),
+                        actor_token_id: None,
                     });
                     removed.push(w);
                 } else {
@@ -967,6 +1761,27 @@ impl<C: Clock> Engine<C> {
                 }
             }
             entry.queue = kept;
+        }
+        for (pool_name, pool) in &mut self.state.pools {
+            let mut kept = VecDeque::with_capacity(pool.queue.len());
+            for w in pool.queue.drain(..) {
+                if w.transient {
+                    self.events.push(AuditEvent {
+                        timestamp: now,
+                        resource: pool_name.clone(),
+                        kind: AuditEventKind::Cancelled,
+                        owner: Some(w.owner.clone()),
+                        lease_id: None,
+                        fence: None,
+                        detail: Some("scope=transient_shutdown".to_string()),
+                        actor_token_id: None,
+                    });
+                    removed.push(w);
+                } else {
+                    kept.push_back(w);
+                }
+            }
+            pool.queue = kept;
         }
         removed
     }
@@ -1043,6 +1858,7 @@ impl<C: Clock> Engine<C> {
             lease_id: Some(removed.lease_id.clone()),
             fence: Some(removed.fence),
             detail: reason.or_else(|| Some("scope=lease".to_string())),
+            actor_token_id: None,
         });
 
         Ok(removed)
@@ -1080,10 +1896,11 @@ impl<C: Clock> Engine<C> {
             lease_id,
             fence,
             detail: Some(reason),
+            actor_token_id: None,
         });
     }
 
-    /// Records an external daemon audit event (such as `Reaped`, `ReleaseRequested`, or `HookFailed`).
+    /// Records an external daemon audit event (such as `Reaped`, `ReleaseRequested`, `ConfigReloaded`, or `HookFailed`).
     pub fn record_event(
         &mut self,
         resource: &str,
@@ -1101,6 +1918,7 @@ impl<C: Clock> Engine<C> {
             lease_id,
             fence,
             detail,
+            actor_token_id: None,
         });
     }
 
@@ -1150,6 +1968,7 @@ impl<C: Clock> Engine<C> {
                     lease_id: Some(lease.lease_id.clone()),
                     fence: Some(lease.fence),
                     detail: None,
+                    actor_token_id: None,
                 });
             }
             if expired_exclusive && entry.policy.quarantine_on_expire {
@@ -1180,34 +1999,39 @@ impl<C: Clock> Engine<C> {
         (expired_all, promoted_all)
     }
 
-    /// Moves a queued waiter to the front of the queue (coordinator policy override).
-    pub fn bump(&mut self, resource: &str, owner: &str) -> Result<(), GovernorError> {
+    /// Moves a queued waiter to the front of a resource or pool queue (coordinator policy override).
+    pub fn bump(&mut self, target: &str, owner: &str) -> Result<(), GovernorError> {
         let now = self.clock.now();
-        let entry = self
-            .state
-            .resources
-            .get_mut(resource)
-            .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), resource.into()))?;
+        let queue = if let Some(pool) = self.state.pools.get_mut(target) {
+            &mut pool.queue
+        } else {
+            let entry = self
+                .state
+                .resources
+                .get_mut(target)
+                .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), target.into()))?;
+            &mut entry.queue
+        };
 
-        let idx = entry
-            .queue
+        let idx = queue
             .iter()
             .position(|w| w.owner == owner)
-            .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), resource.into()))?;
+            .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), target.into()))?;
 
-        let mut waiter = entry.queue.remove(idx).expect("index verified above");
-        if let Some(front) = entry.queue.front() {
+        let mut waiter = queue.remove(idx).expect("index verified above");
+        if let Some(front) = queue.front() {
             waiter.priority = waiter.priority.max(front.priority);
         }
-        entry.queue.push_front(waiter);
+        queue.push_front(waiter);
         self.events.push(AuditEvent {
             timestamp: now,
-            resource: resource.to_string(),
+            resource: target.to_string(),
             kind: AuditEventKind::Reordered,
             owner: Some(owner.to_string()),
             lease_id: None,
             fence: None,
             detail: Some("action=bump".to_string()),
+            actor_token_id: None,
         });
         Ok(())
     }
@@ -1215,17 +2039,22 @@ impl<C: Clock> Engine<C> {
     /// Reorders queued waiters to match the provided owner sequence (unlisted waiters stay behind in FIFO order).
     pub fn reorder(
         &mut self,
-        resource: &str,
+        target: &str,
         ordered_owners: &[String],
     ) -> Result<(), GovernorError> {
         let now = self.clock.now();
-        let entry = self
-            .state
-            .resources
-            .get_mut(resource)
-            .ok_or_else(|| GovernorError::WaiterNotFound(String::new(), resource.into()))?;
+        let queue = if let Some(pool) = self.state.pools.get_mut(target) {
+            &mut pool.queue
+        } else {
+            let entry = self
+                .state
+                .resources
+                .get_mut(target)
+                .ok_or_else(|| GovernorError::WaiterNotFound(String::new(), target.into()))?;
+            &mut entry.queue
+        };
 
-        let mut remaining: Vec<Waiter> = entry.queue.drain(..).collect();
+        let mut remaining: Vec<Waiter> = queue.drain(..).collect();
         let mut next_queue = VecDeque::with_capacity(remaining.len());
 
         for owner in ordered_owners {
@@ -1236,16 +2065,17 @@ impl<C: Clock> Engine<C> {
         for leftover in remaining {
             next_queue.push_back(leftover);
         }
-        entry.queue = next_queue;
+        *queue = next_queue;
 
         self.events.push(AuditEvent {
             timestamp: now,
-            resource: resource.to_string(),
+            resource: target.to_string(),
             kind: AuditEventKind::Reordered,
             owner: None,
             lease_id: None,
             fence: None,
             detail: Some(format!("order={}", ordered_owners.join(","))),
+            actor_token_id: None,
         });
         Ok(())
     }
@@ -1272,6 +2102,7 @@ impl<C: Clock> Engine<C> {
             lease_id: None,
             fence: None,
             detail: None,
+            actor_token_id: None,
         });
     }
 
@@ -1288,6 +2119,56 @@ impl<C: Clock> Engine<C> {
             .iter()
             .map(|(name, entry)| build_snapshot(name, entry))
             .collect()
+    }
+
+    /// Returns a point-in-time snapshot of a single pool, if configured.
+    pub fn pool_snapshot_for(&self, pool: &str) -> Option<PoolSnapshot> {
+        let entry = self.state.pools.get(pool)?;
+        Some(PoolSnapshot {
+            pool: pool.to_string(),
+            description: entry.policy.description.clone(),
+            strategy: entry.policy.strategy,
+            members: entry.policy.members.clone(),
+            queue: entry.queue.iter().cloned().collect(),
+        })
+    }
+
+    /// Returns point-in-time snapshots of all known pools.
+    pub fn pool_snapshots(&self) -> Vec<PoolSnapshot> {
+        self.state
+            .pools
+            .iter()
+            .map(|(name, entry)| PoolSnapshot {
+                pool: name.clone(),
+                description: entry.policy.description.clone(),
+                strategy: entry.policy.strategy,
+                members: entry.policy.members.clone(),
+                queue: entry.queue.iter().cloned().collect(),
+            })
+            .collect()
+    }
+}
+
+fn compare_candidates(a: &PromotableCandidate, b: &PromotableCandidate) -> Ordering {
+    // Higher priority wins (DESC), then earlier enqueued_at wins (ASC), then Direct before Pool.
+    b.waiter
+        .priority
+        .cmp(&a.waiter.priority)
+        .then_with(|| a.waiter.enqueued_at.cmp(&b.waiter.enqueued_at))
+        .then_with(|| match (&a.source, &b.source) {
+            (WaiterSource::Direct, WaiterSource::Direct) => Ordering::Equal,
+            (WaiterSource::Direct, WaiterSource::Pool(_)) => Ordering::Less,
+            (WaiterSource::Pool(_), WaiterSource::Direct) => Ordering::Greater,
+            (WaiterSource::Pool(pa), WaiterSource::Pool(pb)) => pa.cmp(pb),
+        })
+}
+
+fn merge_optional_min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
     }
 }
 
@@ -1313,15 +2194,16 @@ pub fn collect_tracked_pgids(lease: &Lease) -> Vec<TrackedPgid> {
             pgid,
             boot_time_secs: None,
             start_time_us: None,
+            host_id: None,
         })
         .collect()
 }
 
 fn checked_deadline(
-    now: chrono::DateTime<chrono::Utc>,
+    now: DateTime<Utc>,
     ttl_secs: u64,
     max_ttl: u64,
-) -> Result<chrono::DateTime<chrono::Utc>, GovernorError> {
+) -> Result<DateTime<Utc>, GovernorError> {
     let delta = Duration::try_seconds(ttl_secs as i64)
         .ok_or(GovernorError::InvalidTtl(ttl_secs, max_ttl))?;
     now.checked_add_signed(delta)
@@ -1351,6 +2233,8 @@ fn build_snapshot(name: &str, entry: &PersistedResource) -> ResourceSnapshot {
         dirty_reason: entry.dirty_reason.clone(),
         active_leases: entry.active_leases.clone(),
         queue: entry.queue.iter().cloned().collect(),
+        description: entry.policy.description.clone(),
+        meta: entry.policy.meta.clone(),
     }
 }
 
@@ -1450,6 +2334,7 @@ fn insert_by_priority(queue: &mut VecDeque<Waiter>, waiter: Waiter) -> usize {
 fn mint_lease(
     entry: &mut PersistedResource,
     resource: &str,
+    pool: Option<String>,
     owner: String,
     mode: LeaseMode,
     ttl_secs: u64,
@@ -1458,7 +2343,8 @@ fn mint_lease(
     max_shared_readers: Option<usize>,
     invocation_id: Option<String>,
     meta: BTreeMap<String, String>,
-    now: chrono::DateTime<chrono::Utc>,
+    actor_token_id: Option<String>,
+    now: DateTime<Utc>,
 ) -> Result<Lease, GovernorError> {
     let next_fence = entry
         .last_fence
@@ -1493,64 +2379,14 @@ fn mint_lease(
         max_shared_readers,
         invocation_id,
         meta,
+        pool,
+        resource_meta: entry.policy.meta.clone(),
+        last_activity_at: Some(now),
+        stall_warned: false,
+        actor_token_id,
     };
     entry.active_leases.push(lease.clone());
     Ok(lease)
-}
-
-fn promote_waiters(
-    entry: &mut PersistedResource,
-    resource: &str,
-    now: chrono::DateTime<chrono::Utc>,
-    events: &mut Vec<AuditEvent>,
-) -> Result<Vec<Lease>, GovernorError> {
-    if entry.dirty_reason.is_some() || !entry.pending_reap.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Clone into a staging copy so a mid-batch failure (e.g. FenceExhausted) leaves
-    // the queue, active leases, fence counter, and audit buffer completely untouched.
-    let mut next_entry = entry.clone();
-    let mut next_events = Vec::new();
-    let mut promoted = Vec::new();
-
-    while let Some(front) = next_entry.queue.front() {
-        if !is_waiter_promotable(&next_entry, front) {
-            break;
-        }
-        let waiter = next_entry.queue.pop_front().expect("front verified");
-        let mode = waiter.mode;
-        let lease = mint_lease(
-            &mut next_entry,
-            resource,
-            waiter.owner,
-            waiter.mode,
-            waiter.ttl_secs,
-            true,
-            waiter.command,
-            waiter.max_shared_readers,
-            waiter.invocation_id,
-            waiter.meta,
-            now,
-        )?;
-        next_events.push(AuditEvent {
-            timestamp: now,
-            resource: resource.to_string(),
-            kind: AuditEventKind::Granted,
-            owner: Some(lease.owner.clone()),
-            lease_id: Some(lease.lease_id.clone()),
-            fence: Some(lease.fence),
-            detail: Some(format!("promoted={mode}")),
-        });
-        promoted.push(lease);
-        if mode == LeaseMode::Exclusive {
-            break;
-        }
-    }
-
-    *entry = next_entry;
-    events.extend(next_events);
-    Ok(promoted)
 }
 
 #[cfg(test)]
@@ -1572,6 +2408,7 @@ mod tests {
             try_only: false,
             transient: false,
             meta: BTreeMap::new(),
+            actor_token_id: None,
         }
     }
 
@@ -1712,19 +2549,16 @@ mod tests {
 
         clk.advance(Duration::seconds(301));
 
-        // Renewal must reject expired lease even before sweeper runs!
         assert!(matches!(
             engine.renew("slot", &lease.lease_id, 300).unwrap_err(),
             GovernorError::LeaseExpired(_, _)
         ));
-        // Idempotent re-acquire must also reject expired lease!
         assert!(matches!(
             engine
                 .acquire_or_enqueue(req("slot", "lane-1", LeaseMode::Exclusive))
                 .unwrap_err(),
             GovernorError::LeaseExpired(_, _)
         ));
-        // PGID attachment must also reject expired lease!
         assert!(matches!(
             engine
                 .attach_pgid("slot", &lease.lease_id, 9999)
@@ -1757,10 +2591,8 @@ mod tests {
             engine.snapshot_for("slot").unwrap().status,
             ResourceStatusKind::Reaping
         );
-        // Promotion MUST be blocked while pending_reap is present!
         assert!(engine.promote_resource("slot").unwrap().is_empty());
 
-        // Completing reap unblocks promotion of lane-2.
         engine.complete_reap("slot", &l1.lease_id);
         let promoted = engine.promote_resource("slot").unwrap();
         assert_eq!(promoted.len(), 1);
@@ -1785,7 +2617,6 @@ mod tests {
             .acquire_or_enqueue(req("implicit", "w1", LeaseMode::Exclusive))
             .unwrap();
 
-        // Reload config with lower global max_ttl and old-slot removed.
         let cfg2 = GovernorConfig::from_toml_str(
             r#"
             [daemon]
@@ -1830,7 +2661,6 @@ mod tests {
             other => panic!("expected grant, got {other:?}"),
         };
 
-        // Re-acquiring w1 idempotently reports freshly_minted = false even though fence 2 exists!
         let mut r1_again = req("cpu-heavy", "w1", LeaseMode::Shared);
         r1_again.max_shared_readers = Some(2);
         match engine.acquire_or_enqueue(r1_again).unwrap() {
@@ -1867,7 +2697,6 @@ mod tests {
             GovernorError::InvalidTtl(_, _)
         ));
 
-        // Simulate exhausted fence counter.
         engine
             .state
             .resources
@@ -1939,7 +2768,6 @@ mod tests {
         assert_eq!(p2.len(), 1);
         assert_eq!(p2[0].owner, "lane-b");
 
-        // Now expire lane-b -> must quarantine Dirty.
         clk.advance(Duration::seconds(301));
         let (expired, promoted_after_exp) = engine.expire_stale();
         assert_eq!(expired.len(), 1);
@@ -1998,7 +2826,6 @@ mod tests {
         long_waiter.ttl_secs = 600;
         engine.acquire_or_enqueue(long_waiter).unwrap();
 
-        // Lower max_ttl to 60s before promotion.
         let cfg = GovernorConfig::from_toml_str(
             r#"
             [resources.slot]
@@ -2015,7 +2842,6 @@ mod tests {
             60
         );
 
-        // Verify fence exhaustion during promotion keeps queued waiter intact.
         let mut state = engine.state().clone();
         state.resources.get_mut("slot").unwrap().last_fence = FenceToken(u64::MAX);
         let mut exhausted = Engine::from_state(clk, state);
@@ -2051,7 +2877,6 @@ mod tests {
             .acquire_or_enqueue(req("slot", "next", LeaseMode::Exclusive))
             .unwrap();
 
-        // Direct release must NOT promote while tracked PGIDs remain unreaped!
         let promoted = engine.release("slot", &l1.lease_id, None).unwrap();
         assert!(promoted.is_empty());
         assert_eq!(
@@ -2063,5 +2888,248 @@ mod tests {
         let promoted_after = engine.promote_resource("slot").unwrap();
         assert_eq!(promoted_after.len(), 1);
         assert_eq!(promoted_after[0].owner, "next");
+    }
+
+    #[test]
+    fn pool_round_robin_lru_dirty_skipping_idempotency_and_direct_vs_pool_arbitration() {
+        let clk = clock();
+        let mut engine = Engine::new(clk.clone());
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [resources.sim-1]
+            meta = { udid = "UDID-1", model = "iPhone-16" }
+
+            [resources.sim-2]
+            meta = { udid = "UDID-2", model = "iPhone-16" }
+
+            [pools.sims]
+            members = ["sim-1", "sim-2"]
+            strategy = "round_robin"
+            "#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        engine.apply_config(&cfg);
+
+        // First acquire gets sim-1 with resource_meta and pool set.
+        let l1 = match engine
+            .acquire_or_enqueue(req("sims", "lane-1", LeaseMode::Exclusive))
+            .unwrap()
+        {
+            AcquireOutcome::Granted {
+                lease,
+                freshly_minted: true,
+            } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(l1.resource, "sim-1");
+        assert_eq!(l1.pool.as_deref(), Some("sims"));
+        assert_eq!(
+            l1.resource_meta.get("udid").map(String::as_str),
+            Some("UDID-1")
+        );
+
+        // Pool-wide idempotency: re-acquiring `sims` as `lane-1` returns existing sim-1 lease.
+        match engine
+            .acquire_or_enqueue(req("sims", "lane-1", LeaseMode::Exclusive))
+            .unwrap()
+        {
+            AcquireOutcome::Granted {
+                lease,
+                freshly_minted: false,
+            } => assert_eq!(lease.lease_id, l1.lease_id),
+            other => panic!("expected idempotent grant, got {other:?}"),
+        }
+
+        // Second acquire gets sim-2 via round-robin.
+        let l2 = match engine
+            .acquire_or_enqueue(req("sims", "lane-2", LeaseMode::Exclusive))
+            .unwrap()
+        {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(l2.resource, "sim-2");
+
+        // Third acquire queues in single pool-level queue (not duplicated on members).
+        clk.advance(Duration::seconds(5));
+        let mut pool_waiter = req("sims", "lane-pool-wait", LeaseMode::Exclusive);
+        pool_waiter.priority = 5;
+        assert!(matches!(
+            engine.acquire_or_enqueue(pool_waiter).unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+        assert!(engine.queue_for("sim-1").is_empty());
+        assert!(engine.queue_for("sim-2").is_empty());
+        assert_eq!(engine.queue_for("sims").len(), 1);
+
+        // Enqueue a higher-priority direct waiter on sim-1 (priority 10 > 5).
+        clk.advance(Duration::seconds(5));
+        let mut direct_hi = req("sim-1", "lane-direct-hi", LeaseMode::Exclusive);
+        direct_hi.priority = 10;
+        assert!(matches!(
+            engine.acquire_or_enqueue(direct_hi).unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+
+        // Release sim-1 -> strict (priority DESC, enqueued_at ASC) promotes direct_hi over pool_waiter!
+        let p_sim1 = engine.release("sim-1", &l1.lease_id, None).unwrap();
+        assert_eq!(p_sim1.len(), 1);
+        assert_eq!(p_sim1[0].owner, "lane-direct-hi");
+        assert_eq!(p_sim1[0].pool, None);
+
+        // Release sim-2 -> promotes pool_waiter onto sim-2!
+        let p_sim2 = engine.release("sim-2", &l2.lease_id, None).unwrap();
+        assert_eq!(p_sim2.len(), 1);
+        assert_eq!(p_sim2[0].owner, "lane-pool-wait");
+        assert_eq!(p_sim2[0].resource, "sim-2");
+        assert_eq!(p_sim2[0].pool.as_deref(), Some("sims"));
+
+        // Release both, mark sim-1 dirty -> pool acquire skips dirty sim-1 and grants sim-2.
+        engine.release("sim-1", &p_sim1[0].lease_id, None).unwrap();
+        engine.release("sim-2", &p_sim2[0].lease_id, None).unwrap();
+        engine.mark_dirty(
+            "sim-1",
+            "boot failure".into(),
+            AuditEventKind::PreconditionFailed,
+            None,
+            None,
+            None,
+        );
+        let l3 = match engine
+            .acquire_or_enqueue(req("sims", "lane-3", LeaseMode::Exclusive))
+            .unwrap()
+        {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant on healthy sim-2, got {other:?}"),
+        };
+        assert_eq!(l3.resource, "sim-2");
+
+        // Mark sim-2 dirty too -> pool acquire fails closed with PoolAllMembersDirty!
+        engine
+            .release("sim-2", &l3.lease_id, Some("postcondition failed".into()))
+            .unwrap();
+        assert_eq!(
+            engine
+                .acquire_or_enqueue(req("sims", "lane-4", LeaseMode::Exclusive))
+                .unwrap_err(),
+            GovernorError::PoolAllMembersDirty("sims".into())
+        );
+    }
+
+    #[test]
+    fn pool_lru_selects_least_recently_granted_member() {
+        let clk = clock();
+        let mut engine = Engine::new(clk.clone());
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [pools.gpus]
+            members = ["gpu-0", "gpu-1", "gpu-2"]
+            strategy = "least_recently_used"
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg);
+
+        // Acquire + release gpu-0 at t=0, gpu-1 at t=10, gpu-2 at t=20.
+        let mut granted = Vec::new();
+        for (i, owner) in ["a", "b", "c"].iter().enumerate() {
+            let l = match engine
+                .acquire_or_enqueue(req("gpus", owner, LeaseMode::Exclusive))
+                .unwrap()
+            {
+                AcquireOutcome::Granted { lease, .. } => lease,
+                other => panic!("expected grant, got {other:?}"),
+            };
+            granted.push(l.resource.clone());
+            engine.release(&l.resource, &l.lease_id, None).unwrap();
+            clk.advance(Duration::seconds((i as i64 + 1) * 10));
+        }
+        assert_eq!(granted, vec!["gpu-0", "gpu-1", "gpu-2"]);
+
+        // Next grant must pick gpu-0 (oldest last_granted_member_at).
+        let l4 = match engine
+            .acquire_or_enqueue(req("gpus", "d", LeaseMode::Exclusive))
+            .unwrap()
+        {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(l4.resource, "gpu-0");
+    }
+
+    #[test]
+    fn stall_detection_fires_at_most_once_per_fence_and_touch_resets_idle_clock() {
+        let clk = clock();
+        let mut engine = Engine::new(clk.clone());
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [resources.gpu]
+            idle_warn_after = "60s"
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg);
+
+        let lease = match engine
+            .acquire_or_enqueue(req("gpu", "worker-1", LeaseMode::Exclusive))
+            .unwrap()
+        {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+
+        clk.advance(Duration::seconds(30));
+        assert!(engine.stall_candidates().is_empty());
+
+        clk.advance(Duration::seconds(35));
+        assert_eq!(engine.stall_candidates().len(), 1);
+
+        // Touching activity (e.g. stall_check exit 0) resets the idle clock.
+        assert!(engine.touch_lease_activity("gpu", &lease.lease_id));
+        assert!(engine.stall_candidates().is_empty());
+
+        clk.advance(Duration::seconds(60));
+        assert_eq!(engine.stall_candidates().len(), 1);
+        assert!(engine.mark_lease_stalled("gpu", &lease.lease_id, Some("stuck".into())));
+        // Second call for same fence returns false (at most once per fence).
+        assert!(!engine.mark_lease_stalled("gpu", &lease.lease_id, Some("stuck".into())));
+        assert!(engine.stall_candidates().is_empty());
+
+        // Even after renewal, stall_warned stays true for the same fence.
+        engine.renew("gpu", &lease.lease_id, 300).unwrap();
+        clk.advance(Duration::seconds(120));
+        assert!(engine.stall_candidates().is_empty());
+    }
+
+    #[test]
+    fn monotonic_counter_allocates_sequential_ranges_and_guards_overflow() {
+        let mut engine = Engine::new(clock());
+        assert_eq!(engine.next_counter("port", 1).unwrap(), (1, 1));
+        assert_eq!(engine.next_counter("port", 3).unwrap(), (2, 4));
+        assert_eq!(engine.next_counter("port", 1).unwrap(), (5, 5));
+
+        assert_eq!(
+            engine.next_counter("", 1).unwrap_err(),
+            GovernorError::EmptyCounterName
+        );
+        assert_eq!(
+            engine.next_counter("port", 0).unwrap_err(),
+            GovernorError::InvalidCounterCount(0)
+        );
+
+        engine.state.counters.insert("maxed".into(), u64::MAX - 1);
+        assert_eq!(
+            engine.next_counter("maxed", 2).unwrap_err(),
+            GovernorError::CounterOverflow("maxed".into())
+        );
+        assert_eq!(
+            engine.next_counter("maxed", 1).unwrap(),
+            (u64::MAX, u64::MAX)
+        );
+        assert_eq!(
+            engine.next_counter("maxed", 1).unwrap_err(),
+            GovernorError::CounterOverflow("maxed".into())
+        );
     }
 }

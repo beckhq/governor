@@ -375,6 +375,7 @@ mod tests {
                 try_only: false,
                 transient: false,
                 meta: BTreeMap::new(),
+                actor_token_id: None,
             })
             .unwrap();
 
@@ -412,6 +413,7 @@ mod tests {
                 lease_id: Some("local-pg-f1".to_string()),
                 fence: Some(FenceToken(1)),
                 detail: None,
+                actor_token_id: None,
             },
             AuditEvent {
                 timestamp: ts,
@@ -421,6 +423,7 @@ mod tests {
                 lease_id: Some("other-f1".to_string()),
                 fence: Some(FenceToken(1)),
                 detail: None,
+                actor_token_id: None,
             },
             AuditEvent {
                 timestamp: ts,
@@ -430,6 +433,7 @@ mod tests {
                 lease_id: Some("local-pg-f1".to_string()),
                 fence: Some(FenceToken(1)),
                 detail: None,
+                actor_token_id: None,
             },
         ])
         .unwrap();

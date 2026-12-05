@@ -63,6 +63,9 @@ pub fn load_config(
         let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
             DaemonError::Config(format!("invalid TOML in `{}`: {e}", expanded.display()))
         })?;
+        cfg.validate().map_err(|e| {
+            DaemonError::Config(format!("invalid config in `{}`: {e}", expanded.display()))
+        })?;
         return Ok((cfg, Some(expanded)));
     }
 
@@ -73,6 +76,9 @@ pub fn load_config(
         })?;
         let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
             DaemonError::Config(format!("invalid TOML in `{}`: {e}", local.display()))
+        })?;
+        cfg.validate().map_err(|e| {
+            DaemonError::Config(format!("invalid config in `{}`: {e}", local.display()))
         })?;
         return Ok((cfg, Some(local)));
     }
@@ -85,10 +91,47 @@ pub fn load_config(
         let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
             DaemonError::Config(format!("invalid TOML in `{}`: {e}", user_cfg.display()))
         })?;
+        cfg.validate().map_err(|e| {
+            DaemonError::Config(format!("invalid config in `{}`: {e}", user_cfg.display()))
+        })?;
         return Ok((cfg, Some(user_cfg)));
     }
 
     Ok((GovernorConfig::default(), None))
+}
+
+/// Resolves a stable host identifier for tagging local vs. remote tracked PGIDs.
+pub fn resolve_host_id(config: &GovernorConfig) -> String {
+    if let Some(explicit) = &config.daemon.host_id
+        && !explicit.trim().is_empty()
+    {
+        return explicit.trim().to_string();
+    }
+    current_hostname().unwrap_or_else(|| "localhost".to_string())
+}
+
+/// Returns the local machine's hostname via POSIX `gethostname`.
+pub fn current_hostname() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid writable memory of length `buf.len()`.
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let name = String::from_utf8_lossy(&buf[..nul]).trim().to_string();
+        if name.is_empty() { None } else { Some(name) }
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 /// Resolves daemon socket and state file paths.

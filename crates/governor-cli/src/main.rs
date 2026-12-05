@@ -5,7 +5,7 @@ mod skill;
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use governor_core::{
-    AuditEvent, FenceToken, LeaseMode, ResourceSnapshot, RpcRequest, RpcResponse,
+    AuditEvent, FenceToken, LeaseMode, PoolSnapshot, ResourceSnapshot, RpcRequest, RpcResponse,
     format_duration_compact, parse_duration_secs,
 };
 use governor_daemon::{
@@ -78,7 +78,7 @@ fn parse_meta_kv(raw: &str) -> Result<(String, String), String> {
 enum Command {
     /// Zero-config Tier 1 wrapper: acquire, heartbeat, export GOVERNOR_FENCE, reap PGID, release.
     Run {
-        #[arg(short, long)]
+        #[arg(short, long, alias = "pool")]
         resource: String,
         #[arg(long, value_enum, default_value_t = ModeArg::Exclusive)]
         mode: ModeArg,
@@ -109,7 +109,7 @@ enum Command {
     },
     /// Acquire a named-lane lease (blocks until granted unless --no-wait is set).
     Acquire {
-        #[arg(short, long)]
+        #[arg(short, long, alias = "pool")]
         resource: String,
         #[arg(long)]
         owner: String,
@@ -133,7 +133,7 @@ enum Command {
     },
     /// Join a resource queue asynchronously without blocking the caller.
     Enqueue {
-        #[arg(short, long)]
+        #[arg(short, long, alias = "pool")]
         resource: String,
         #[arg(long)]
         owner: String,
@@ -189,7 +189,7 @@ enum Command {
     /// Inspect active leases, fencing counters, commands, and waiter queues.
     #[command(visible_alias = "ls")]
     Status {
-        #[arg(short, long)]
+        #[arg(short, long, alias = "pool")]
         resource: Option<String>,
     },
     /// Coordinator queue management (list, bump, reorder, cancel).
@@ -201,6 +201,16 @@ enum Command {
     ClearDirty {
         #[arg(short, long)]
         resource: String,
+    },
+    /// Allocate strictly monotonic counter IDs (atomically persisted).
+    Next {
+        #[arg(short, long)]
+        resource: String,
+        #[arg(long, default_value_t = 1)]
+        count: u64,
+        /// Optional zero-pad width for plain-text output (e.g. --width 4 -> 0001).
+        #[arg(long)]
+        width: Option<usize>,
     },
     /// Inspect append-only JSONL audit history.
     Audit {
@@ -235,23 +245,23 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum QueueCommand {
     Ls {
-        #[arg(short, long)]
+        #[arg(short, long, alias = "pool")]
         resource: String,
     },
     Bump {
-        #[arg(short, long)]
+        #[arg(short, long, alias = "pool")]
         resource: String,
         #[arg(long)]
         owner: String,
     },
     Reorder {
-        #[arg(short, long)]
+        #[arg(short, long, alias = "pool")]
         resource: String,
         #[arg(long, value_delimiter = ',')]
         order: Vec<String>,
     },
     Cancel {
-        #[arg(short, long)]
+        #[arg(short, long, alias = "pool")]
         resource: String,
         #[arg(long)]
         owner: String,
@@ -267,6 +277,8 @@ enum DaemonCommand {
     },
     Stop,
     Status,
+    /// Live-reload governor.toml policies, pools, hooks, and auth tokens without dropping active leases.
+    Reload,
 }
 
 #[derive(Debug, Subcommand)]
@@ -320,7 +332,9 @@ async fn main() -> ExitCode {
         Command::Daemon { action } => match action {
             DaemonCommand::Start { foreground } => {
                 if foreground {
-                    match DaemonServer::bind(config, paths).await {
+                    match DaemonServer::bind_with_config_path(config, loaded_config_path, paths)
+                        .await
+                    {
                         Ok(server) => {
                             if let Err(err) = server.run_with_signals().await {
                                 print_error(cli.json, "daemon_error", &err.to_string());
@@ -392,6 +406,10 @@ async fn main() -> ExitCode {
                         ExitCode::from(1)
                     }
                 }
+            }
+            DaemonCommand::Reload => {
+                let client = DaemonClient::new(&paths.socket_path);
+                send_and_print(&client, &RpcRequest::ReloadConfig, cli.json).await
             }
         },
         Command::Run {
@@ -691,6 +709,66 @@ async fn main() -> ExitCode {
             let client = DaemonClient::new(&paths.socket_path);
             send_and_print(&client, &RpcRequest::ClearDirty { resource }, cli.json).await
         }
+        Command::Next {
+            resource,
+            count,
+            width,
+        } => {
+            let client = match ensure_daemon_running(
+                &paths.socket_path,
+                Some(&paths.state_dir),
+                loaded_config_path.as_deref(),
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    print_error(cli.json, "daemon_start_failed", &err.to_string());
+                    return ExitCode::from(1);
+                }
+            };
+            match client
+                .request(&RpcRequest::NextCounter {
+                    name: resource,
+                    count,
+                })
+                .await
+            {
+                Ok(RpcResponse::CounterAllocated {
+                    name,
+                    start,
+                    end,
+                    count,
+                }) => {
+                    if cli.json {
+                        print_response(
+                            true,
+                            RpcResponse::CounterAllocated {
+                                name,
+                                start,
+                                end,
+                                count,
+                            },
+                        )
+                    } else {
+                        let w = width.unwrap_or(0);
+                        for v in start..=end {
+                            if w > 0 {
+                                println!("{v:0>w$}");
+                            } else {
+                                println!("{v}");
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                }
+                Ok(other) => print_response(cli.json, other),
+                Err(err) => {
+                    print_error(cli.json, "daemon_error", &err.to_string());
+                    ExitCode::from(1)
+                }
+            }
+        }
         Command::Audit { resource, limit } => {
             let client = match ensure_daemon_running(
                 &paths.socket_path,
@@ -760,17 +838,51 @@ fn print_response(json: bool, resp: RpcResponse) -> ExitCode {
             socket,
             state_dir,
             uptime_secs,
+            http_listen,
         } => {
             println!("daemon: running (pid {pid}, v{version}, uptime {uptime_secs}s)");
             println!("socket: {socket}");
             println!("state:  {state_dir}");
+            if let Some(listen) = http_listen {
+                println!("http:   {listen}");
+            }
         }
         RpcResponse::ShuttingDown => {
             println!("daemon: stopped");
         }
-        RpcResponse::Granted { lease } => {
+        RpcResponse::ConfigReloaded {
+            config_path,
+            resources_count,
+            pools_count,
+            warnings,
+        } => {
             println!(
-                "granted `{}` lease={} owner={} mode={} fence={} expires={}",
+                "reloaded config{} (resources={resources_count}, pools={pools_count})",
+                config_path
+                    .as_deref()
+                    .map(|p| format!(" `{p}`"))
+                    .unwrap_or_default()
+            );
+            for w in warnings {
+                eprintln!("governor: warning: {w}");
+            }
+        }
+        RpcResponse::CounterAllocated {
+            name,
+            start,
+            end,
+            count,
+        } => {
+            println!("allocated `{name}` start={start} end={end} count={count}");
+        }
+        RpcResponse::Granted { lease } => {
+            let pool_str = lease
+                .pool
+                .as_deref()
+                .map(|p| format!(" pool={p}"))
+                .unwrap_or_default();
+            println!(
+                "granted `{}`{pool_str} lease={} owner={} mode={} fence={} expires={}",
                 lease.resource,
                 lease.lease_id,
                 lease.owner,
@@ -837,8 +949,8 @@ fn print_response(json: bool, resp: RpcResponse) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
-        RpcResponse::Status { resources } => {
-            print_status_table(&resources);
+        RpcResponse::Status { resources, pools } => {
+            print_status_table(&resources, &pools);
         }
         RpcResponse::Queue { resource, waiters } => {
             if waiters.is_empty() {
@@ -884,9 +996,38 @@ fn print_response(json: bool, resp: RpcResponse) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn print_status_table(resources: &[ResourceSnapshot]) {
-    if resources.is_empty() {
+fn print_status_table(resources: &[ResourceSnapshot], pools: &[PoolSnapshot]) {
+    if resources.is_empty() && pools.is_empty() {
         println!("no active or known resources");
+        return;
+    }
+
+    if !pools.is_empty() {
+        println!("{:<18} {:<20} {:<10} MEMBERS", "POOL", "STRATEGY", "QUEUED");
+        for p in pools {
+            println!(
+                "{:<18} {:<20} {:<10} {}",
+                p.pool,
+                p.strategy,
+                p.queue.len(),
+                p.members.join(", ")
+            );
+            if !p.queue.is_empty() {
+                let owners: Vec<String> = p
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| format!("{i}:{}({})", w.owner, w.mode))
+                    .collect();
+                println!("  pool queue [{}]: {}", p.pool, owners.join(", "));
+            }
+        }
+        if !resources.is_empty() {
+            println!();
+        }
+    }
+
+    if resources.is_empty() {
         return;
     }
 

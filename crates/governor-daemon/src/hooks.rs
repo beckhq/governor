@@ -18,6 +18,10 @@ pub enum HookEvent {
     Postcondition,
     OnGrant,
     OnExpire,
+    OnDirty,
+    OnPostconditionFail,
+    StallCheck,
+    OnStall,
 }
 
 impl HookEvent {
@@ -27,6 +31,10 @@ impl HookEvent {
             Self::Postcondition => "postcondition",
             Self::OnGrant => "on_grant",
             Self::OnExpire => "on_expire",
+            Self::OnDirty => "on_dirty",
+            Self::OnPostconditionFail => "on_postcondition_fail",
+            Self::StallCheck => "stall_check",
+            Self::OnStall => "on_stall",
         }
     }
 }
@@ -41,6 +49,9 @@ pub struct HookContext {
     pub mode: LeaseMode,
     pub event: HookEvent,
     pub meta: BTreeMap<String, String>,
+    pub pool: Option<String>,
+    pub resource_meta: BTreeMap<String, String>,
+    pub dirty_reason: Option<String>,
 }
 
 /// Structured outcome of a bounded shell hook execution.
@@ -71,6 +82,17 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
             };
         }
     };
+    let validated_resource_meta = match validate_meta_keys(&ctx.resource_meta) {
+        Ok(pairs) => pairs,
+        Err(err) => {
+            return HookOutcome {
+                success: false,
+                exit_code: None,
+                timed_out: false,
+                detail: err.to_string(),
+            };
+        }
+    };
 
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
@@ -79,10 +101,14 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Clear any inherited `GOVERNOR_META_*` variables so stale parent env cannot leak into hooks.
+    // Clear any inherited Governor metadata/pool/dirty variables so stale parent env cannot leak
+    // into hooks or allow caller spoofing of operator-configured resource metadata.
     for (k, _) in std::env::vars_os() {
         if let Some(s) = k.to_str()
-            && s.starts_with("GOVERNOR_META_")
+            && (s.starts_with("GOVERNOR_META_")
+                || s.starts_with("GOVERNOR_RESOURCE_META_")
+                || s == "GOVERNOR_POOL"
+                || s == "GOVERNOR_DIRTY_REASON")
         {
             cmd.env_remove(s);
         }
@@ -95,8 +121,18 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
         .env("GOVERNOR_MODE", ctx.mode.to_string())
         .env("GOVERNOR_EVENT", ctx.event.as_str());
 
+    if let Some(pool) = &ctx.pool {
+        cmd.env("GOVERNOR_POOL", pool);
+    }
+    if let Some(reason) = &ctx.dirty_reason {
+        cmd.env("GOVERNOR_DIRTY_REASON", reason);
+    }
+
     for (clean_key, v) in validated_meta {
         cmd.env(format!("GOVERNOR_META_{clean_key}"), v);
+    }
+    for (clean_key, v) in validated_resource_meta {
+        cmd.env(format!("GOVERNOR_RESOURCE_META_{clean_key}"), v);
     }
 
     #[cfg(unix)]
@@ -239,6 +275,21 @@ fn summarize_output(stdout: &[u8], stderr: &[u8], code: Option<i32>) -> String {
 mod tests {
     use super::*;
 
+    fn sample_ctx(event: HookEvent) -> HookContext {
+        HookContext {
+            resource: "build-checkout".to_string(),
+            owner: "lane:pr-42".to_string(),
+            lease_id: "build-checkout-f7".to_string(),
+            fence: FenceToken(7),
+            mode: LeaseMode::Exclusive,
+            event,
+            meta: BTreeMap::from([("thread-id".to_string(), "t-99".to_string())]),
+            pool: None,
+            resource_meta: BTreeMap::new(),
+            dirty_reason: None,
+        }
+    }
+
     #[test]
     fn sanitizes_meta_keys_safely() {
         assert_eq!(sanitize_meta_key("thread_id").as_deref(), Some("THREAD_ID"));
@@ -247,19 +298,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hook_exports_standard_and_sanitized_meta_env_vars() {
-        let ctx = HookContext {
-            resource: "build-checkout".to_string(),
-            owner: "lane:pr-42".to_string(),
-            lease_id: "build-checkout-f7".to_string(),
-            fence: FenceToken(7),
-            mode: LeaseMode::Exclusive,
-            event: HookEvent::Postcondition,
-            meta: BTreeMap::from([("thread-id".to_string(), "t-99".to_string())]),
-        };
+    async fn hook_exports_standard_pool_resource_meta_dirty_reason_and_caller_meta() {
+        let mut ctx = sample_ctx(HookEvent::OnDirty);
+        ctx.pool = Some("ios-sims".to_string());
+        ctx.resource_meta = BTreeMap::from([("udid".to_string(), "SIM-42".to_string())]);
+        ctx.dirty_reason = Some("boot check failed".to_string());
 
         let out = run_hook(
-            r#"printf '%s|%s|%s|%s|%s|%s|%s' "$GOVERNOR_RESOURCE" "$GOVERNOR_OWNER" "$GOVERNOR_LEASE_ID" "$GOVERNOR_FENCE" "$GOVERNOR_MODE" "$GOVERNOR_EVENT" "$GOVERNOR_META_THREAD_ID""#,
+            r#"printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' "$GOVERNOR_RESOURCE" "$GOVERNOR_OWNER" "$GOVERNOR_LEASE_ID" "$GOVERNOR_FENCE" "$GOVERNOR_MODE" "$GOVERNOR_EVENT" "$GOVERNOR_META_THREAD_ID" "$GOVERNOR_POOL" "$GOVERNOR_RESOURCE_META_UDID" "$GOVERNOR_DIRTY_REASON""#,
             &ctx,
             Duration::from_secs(5),
         )
@@ -268,24 +314,17 @@ mod tests {
         assert!(out.success);
         assert_eq!(
             out.detail,
-            "build-checkout|lane:pr-42|build-checkout-f7|7|exclusive|postcondition|t-99"
+            "build-checkout|lane:pr-42|build-checkout-f7|7|exclusive|on_dirty|t-99|ios-sims|SIM-42|boot check failed"
         );
     }
 
     #[tokio::test]
     async fn hook_rejects_colliding_meta_keys() {
-        let ctx = HookContext {
-            resource: "db".to_string(),
-            owner: "lane:1".to_string(),
-            lease_id: "db-f1".to_string(),
-            fence: FenceToken(1),
-            mode: LeaseMode::Exclusive,
-            event: HookEvent::OnGrant,
-            meta: BTreeMap::from([
-                ("a-b".to_string(), "1".to_string()),
-                ("a_b".to_string(), "2".to_string()),
-            ]),
-        };
+        let mut ctx = sample_ctx(HookEvent::OnGrant);
+        ctx.meta = BTreeMap::from([
+            ("a-b".to_string(), "1".to_string()),
+            ("a_b".to_string(), "2".to_string()),
+        ]);
 
         let out = run_hook("true", &ctx, Duration::from_secs(5)).await;
         assert!(!out.success);
@@ -294,15 +333,8 @@ mod tests {
 
     #[tokio::test]
     async fn hook_failure_returns_nonzero_and_stderr() {
-        let ctx = HookContext {
-            resource: "db".to_string(),
-            owner: "lane:1".to_string(),
-            lease_id: "db-f1".to_string(),
-            fence: FenceToken(1),
-            mode: LeaseMode::Exclusive,
-            event: HookEvent::Postcondition,
-            meta: BTreeMap::new(),
-        };
+        let mut ctx = sample_ctx(HookEvent::Postcondition);
+        ctx.meta.clear();
 
         let out = run_hook(
             "echo 'dirty tree' >&2; exit 3",
@@ -322,15 +354,8 @@ mod tests {
         if std::env::var("GOVERNOR_INTEGRATION_TESTS").ok().as_deref() != Some("1") {
             return;
         }
-        let ctx = HookContext {
-            resource: "db".to_string(),
-            owner: "lane:1".to_string(),
-            lease_id: "db-f1".to_string(),
-            fence: FenceToken(1),
-            mode: LeaseMode::Exclusive,
-            event: HookEvent::Postcondition,
-            meta: BTreeMap::new(),
-        };
+        let mut ctx = sample_ctx(HookEvent::Postcondition);
+        ctx.meta.clear();
 
         let started = std::time::Instant::now();
         let out = run_hook("sleep 30 & exit 0", &ctx, Duration::from_millis(250)).await;
