@@ -6,14 +6,26 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
 governor-core.workspace = true
 governor-engine.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 libc.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tower.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

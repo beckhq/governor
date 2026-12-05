@@ -1,7 +1,10 @@
 use crate::DaemonError;
 use crate::paths::expand_tilde;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use governor_core::{CallerRole, GovernorConfig, GovernorError, RpcRequest, SecretString};
 use std::fs;
+use std::path::Path;
 
 /// Authenticated bearer token resolved from config (`token`, `token_file`, or `token_env`).
 #[derive(Debug, Clone)]
@@ -47,6 +50,35 @@ impl CallerContext {
             is_uds: false,
         }
     }
+}
+
+/// Generates a cryptographically random bearer token (`gov_<base64url>`, 256 bits entropy)
+/// using the OS CSPRNG.
+pub fn generate_token() -> Result<SecretString, DaemonError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| DaemonError::Protocol(format!("OS CSPRNG failure: {e}")))?;
+    let encoded = URL_SAFE_NO_PAD.encode(bytes);
+    Ok(SecretString::new(format!("gov_{encoded}")))
+}
+
+/// Reads and trims a bearer token from a file on disk (preferred over CLI flags so tokens stay out of `ps`).
+pub fn load_token_from_file(path: &Path) -> Result<SecretString, DaemonError> {
+    let expanded = expand_tilde(&path.to_string_lossy());
+    let raw = fs::read_to_string(&expanded).map_err(|e| {
+        DaemonError::Config(format!(
+            "failed to read token file `{}`: {e}",
+            expanded.display()
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DaemonError::Config(format!(
+            "token file `{}` is empty",
+            expanded.display()
+        )));
+    }
+    Ok(SecretString::new(trimmed.to_string()))
 }
 
 /// Resolves and validates all configured `[[auth.tokens]]` entries before starting or reloading.

@@ -6,15 +6,15 @@ use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use governor_core::{
     AuditEvent, FenceToken, LeaseMode, PoolSnapshot, ResourceSnapshot, RpcRequest, RpcResponse,
-    format_duration_compact, parse_duration_secs,
+    SecretString, format_duration_compact, parse_duration_secs,
 };
 use governor_daemon::{
-    DaemonClient, DaemonServer, ensure_daemon_running, load_config,
-    resolve_runtime_paths_with_state_dir,
+    DaemonClient, DaemonServer, RuntimePaths, ensure_daemon_running, generate_token, load_config,
+    load_token_from_file, resolve_runtime_paths_with_state_dir,
 };
 use skill::SkillTarget;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,18 @@ struct Cli {
     /// Explicit state directory override for engine state and audit logs.
     #[arg(long, global = true, env = "GOVERNOR_STATE_DIR")]
     state_dir: Option<PathBuf>,
+
+    /// Remote Governor HTTP/HTTPS hub URL (disables local daemon auto-start).
+    #[arg(long, global = true, env = "GOVERNOR_URL")]
+    url: Option<String>,
+
+    /// Bearer token for remote HTTP/HTTPS hub (prefer --token-file to keep secrets out of `ps`).
+    #[arg(long, global = true, env = "GOVERNOR_TOKEN")]
+    token: Option<String>,
+
+    /// File containing bearer token for remote HTTP/HTTPS hub.
+    #[arg(long, global = true, env = "GOVERNOR_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -219,6 +231,11 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Manage bearer tokens for remote HTTP/HTTPS access.
+    Token {
+        #[command(subcommand)]
+        action: TokenCommand,
+    },
     /// Manage the local Governor daemon.
     Daemon {
         #[command(subcommand)]
@@ -269,6 +286,12 @@ enum QueueCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum TokenCommand {
+    /// Generate a cryptographically random bearer token (`gov_<base64url>`).
+    Generate,
+}
+
+#[derive(Debug, Subcommand)]
 enum DaemonCommand {
     Start {
         /// Run the daemon in the foreground instead of detaching.
@@ -306,6 +329,22 @@ async fn main() -> ExitCode {
         Command::Skill {
             action: SkillCommand::Install { target, dir },
         } => return skill::install_skill(*target, dir.as_deref(), cli.json),
+        Command::Token {
+            action: TokenCommand::Generate,
+        } => match generate_token() {
+            Ok(tok) => {
+                if cli.json {
+                    println!("{}", serde_json::json!({ "token": tok.expose() }));
+                } else {
+                    println!("{}", tok.expose());
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                print_error(cli.json, "token_generate_failed", &err.to_string());
+                return ExitCode::from(1);
+            }
+        },
         Command::Bench {
             workers,
             iterations,
@@ -314,6 +353,10 @@ async fn main() -> ExitCode {
         } => return bench::run_bench(*workers, *iterations, *work_ms, *shared_max, cli.json).await,
         _ => {}
     }
+
+    let remote_url = cli.url.clone();
+    let remote_token = cli.token.clone();
+    let remote_token_file = cli.token_file.clone();
 
     let (config, loaded_config_path) = match load_config(cli.config.as_deref()) {
         Ok(pair) => pair,
@@ -331,6 +374,14 @@ async fn main() -> ExitCode {
     match cli.command {
         Command::Daemon { action } => match action {
             DaemonCommand::Start { foreground } => {
+                if remote_url.is_some() {
+                    print_error(
+                        cli.json,
+                        "invalid_arguments",
+                        "cannot run `daemon start` with --url / GOVERNOR_URL set",
+                    );
+                    return ExitCode::from(2);
+                }
                 if foreground {
                     match DaemonServer::bind_with_config_path(config, loaded_config_path, paths)
                         .await
@@ -370,7 +421,22 @@ async fn main() -> ExitCode {
                 }
             }
             DaemonCommand::Stop => {
-                let client = DaemonClient::new(&paths.socket_path);
+                let client = match build_client(
+                    remote_url.as_deref(),
+                    remote_token.as_deref(),
+                    remote_token_file.as_deref(),
+                    &paths,
+                    loaded_config_path.as_deref(),
+                    false,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        print_error(cli.json, "client_error", &err);
+                        return ExitCode::from(1);
+                    }
+                };
                 match client.request(&RpcRequest::Shutdown).await {
                     Ok(RpcResponse::ShuttingDown) => {
                         let deadline = Instant::now() + Duration::from_secs(3);
@@ -387,7 +453,22 @@ async fn main() -> ExitCode {
                 }
             }
             DaemonCommand::Status => {
-                let client = DaemonClient::new(&paths.socket_path);
+                let client = match build_client(
+                    remote_url.as_deref(),
+                    remote_token.as_deref(),
+                    remote_token_file.as_deref(),
+                    &paths,
+                    loaded_config_path.as_deref(),
+                    false,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        print_error(cli.json, "client_error", &err);
+                        return ExitCode::from(1);
+                    }
+                };
                 match client.ping().await {
                     Ok(resp) => print_response(cli.json, resp),
                     Err(_) => {
@@ -396,19 +477,35 @@ async fn main() -> ExitCode {
                                 "{}",
                                 serde_json::json!({
                                     "running": false,
+                                    "endpoint": client.endpoint_label(),
                                     "socket": paths.socket_path.display().to_string(),
                                     "state_dir": paths.state_dir.display().to_string(),
                                 })
                             );
                         } else {
-                            println!("daemon: stopped (socket: {})", paths.socket_path.display());
+                            println!("daemon: stopped (endpoint: {})", client.endpoint_label());
                         }
                         ExitCode::from(1)
                     }
                 }
             }
             DaemonCommand::Reload => {
-                let client = DaemonClient::new(&paths.socket_path);
+                let client = match build_client(
+                    remote_url.as_deref(),
+                    remote_token.as_deref(),
+                    remote_token_file.as_deref(),
+                    &paths,
+                    loaded_config_path.as_deref(),
+                    false,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        print_error(cli.json, "client_error", &err);
+                        return ExitCode::from(1);
+                    }
+                };
                 send_and_print(&client, &RpcRequest::ReloadConfig, cli.json).await
             }
         },
@@ -425,16 +522,19 @@ async fn main() -> ExitCode {
             meta,
             cmd,
         } => {
-            let client = match ensure_daemon_running(
-                &paths.socket_path,
-                Some(&paths.state_dir),
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
                 loaded_config_path.as_deref(),
+                true,
             )
             .await
             {
                 Ok(c) => c,
                 Err(err) => {
-                    print_error(cli.json, "daemon_start_failed", &err.to_string());
+                    print_error(cli.json, "daemon_start_failed", &err);
                     return ExitCode::from(1);
                 }
             };
@@ -477,16 +577,19 @@ async fn main() -> ExitCode {
             command,
             meta,
         } => {
-            let client = match ensure_daemon_running(
-                &paths.socket_path,
-                Some(&paths.state_dir),
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
                 loaded_config_path.as_deref(),
+                true,
             )
             .await
             {
                 Ok(c) => c,
                 Err(err) => {
-                    print_error(cli.json, "daemon_start_failed", &err.to_string());
+                    print_error(cli.json, "daemon_start_failed", &err);
                     return ExitCode::from(1);
                 }
             };
@@ -537,16 +640,19 @@ async fn main() -> ExitCode {
             command,
             meta,
         } => {
-            let client = match ensure_daemon_running(
-                &paths.socket_path,
-                Some(&paths.state_dir),
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
                 loaded_config_path.as_deref(),
+                true,
             )
             .await
             {
                 Ok(c) => c,
                 Err(err) => {
-                    print_error(cli.json, "daemon_start_failed", &err.to_string());
+                    print_error(cli.json, "daemon_start_failed", &err);
                     return ExitCode::from(1);
                 }
             };
@@ -571,7 +677,22 @@ async fn main() -> ExitCode {
             lease,
             ttl,
         } => {
-            let client = DaemonClient::new(&paths.socket_path);
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
+                loaded_config_path.as_deref(),
+                false,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    print_error(cli.json, "client_error", &err);
+                    return ExitCode::from(1);
+                }
+            };
             send_and_print(
                 &client,
                 &RpcRequest::Renew {
@@ -584,7 +705,22 @@ async fn main() -> ExitCode {
             .await
         }
         Command::Release { resource, lease } => {
-            let client = DaemonClient::new(&paths.socket_path);
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
+                loaded_config_path.as_deref(),
+                false,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    print_error(cli.json, "client_error", &err);
+                    return ExitCode::from(1);
+                }
+            };
             send_and_print(
                 &client,
                 &RpcRequest::Release {
@@ -609,7 +745,22 @@ async fn main() -> ExitCode {
                 );
                 return ExitCode::from(2);
             }
-            let client = DaemonClient::new(&paths.socket_path);
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
+                loaded_config_path.as_deref(),
+                false,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    print_error(cli.json, "client_error", &err);
+                    return ExitCode::from(1);
+                }
+            };
             send_and_print(
                 &client,
                 &RpcRequest::CancelLease {
@@ -623,7 +774,22 @@ async fn main() -> ExitCode {
             .await
         }
         Command::Verify { resource, fence } => {
-            let client = DaemonClient::new(&paths.socket_path);
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
+                loaded_config_path.as_deref(),
+                false,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    print_error(cli.json, "verify_failed", &err);
+                    return ExitCode::from(1);
+                }
+            };
             match client
                 .request(&RpcRequest::Verify {
                     resource,
@@ -664,32 +830,38 @@ async fn main() -> ExitCode {
             }
         }
         Command::Status { resource } => {
-            let client = match ensure_daemon_running(
-                &paths.socket_path,
-                Some(&paths.state_dir),
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
                 loaded_config_path.as_deref(),
+                true,
             )
             .await
             {
                 Ok(c) => c,
                 Err(err) => {
-                    print_error(cli.json, "daemon_start_failed", &err.to_string());
+                    print_error(cli.json, "daemon_start_failed", &err);
                     return ExitCode::from(1);
                 }
             };
             send_and_print(&client, &RpcRequest::Status { resource }, cli.json).await
         }
         Command::Queue { action } => {
-            let client = match ensure_daemon_running(
-                &paths.socket_path,
-                Some(&paths.state_dir),
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
                 loaded_config_path.as_deref(),
+                true,
             )
             .await
             {
                 Ok(c) => c,
                 Err(err) => {
-                    print_error(cli.json, "daemon_start_failed", &err.to_string());
+                    print_error(cli.json, "daemon_start_failed", &err);
                     return ExitCode::from(1);
                 }
             };
@@ -706,7 +878,22 @@ async fn main() -> ExitCode {
             send_and_print(&client, &req, cli.json).await
         }
         Command::ClearDirty { resource } => {
-            let client = DaemonClient::new(&paths.socket_path);
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
+                loaded_config_path.as_deref(),
+                false,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    print_error(cli.json, "client_error", &err);
+                    return ExitCode::from(1);
+                }
+            };
             send_and_print(&client, &RpcRequest::ClearDirty { resource }, cli.json).await
         }
         Command::Next {
@@ -714,16 +901,19 @@ async fn main() -> ExitCode {
             count,
             width,
         } => {
-            let client = match ensure_daemon_running(
-                &paths.socket_path,
-                Some(&paths.state_dir),
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
                 loaded_config_path.as_deref(),
+                true,
             )
             .await
             {
                 Ok(c) => c,
                 Err(err) => {
-                    print_error(cli.json, "daemon_start_failed", &err.to_string());
+                    print_error(cli.json, "daemon_start_failed", &err);
                     return ExitCode::from(1);
                 }
             };
@@ -770,22 +960,57 @@ async fn main() -> ExitCode {
             }
         }
         Command::Audit { resource, limit } => {
-            let client = match ensure_daemon_running(
-                &paths.socket_path,
-                Some(&paths.state_dir),
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
                 loaded_config_path.as_deref(),
+                true,
             )
             .await
             {
                 Ok(c) => c,
                 Err(err) => {
-                    print_error(cli.json, "daemon_start_failed", &err.to_string());
+                    print_error(cli.json, "daemon_start_failed", &err);
                     return ExitCode::from(1);
                 }
             };
             send_and_print(&client, &RpcRequest::Audit { resource, limit }, cli.json).await
         }
-        Command::Skill { .. } | Command::Bench { .. } => unreachable!("handled above"),
+        Command::Skill { .. } | Command::Bench { .. } | Command::Token { .. } => {
+            unreachable!("handled above")
+        }
+    }
+}
+
+/// Resolves a unified UDS or HTTP/HTTPS `DaemonClient`.
+/// Never lazy-auto-starts a local daemon when `remote_url` (`--url` / `GOVERNOR_URL`) is set.
+async fn build_client(
+    remote_url: Option<&str>,
+    token_inline: Option<&str>,
+    token_file: Option<&Path>,
+    paths: &RuntimePaths,
+    config_path: Option<&Path>,
+    auto_start_local: bool,
+) -> Result<DaemonClient, String> {
+    if let Some(url) = remote_url {
+        let token = if let Some(path) = token_file {
+            Some(load_token_from_file(path).map_err(|e| e.to_string())?)
+        } else {
+            token_inline
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| SecretString::new(s.to_string()))
+        };
+        return DaemonClient::new_http(url, token).map_err(|e| e.to_string());
+    }
+    if auto_start_local {
+        ensure_daemon_running(&paths.socket_path, Some(&paths.state_dir), config_path)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(DaemonClient::new(&paths.socket_path))
     }
 }
 

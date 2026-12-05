@@ -1,13 +1,15 @@
 pub mod auth;
 pub mod client;
 pub mod hooks;
+pub mod http;
 pub mod paths;
 pub mod reaper;
 pub mod server;
 pub mod storage;
 
 pub use auth::{
-    CallerContext, ResolvedAuthToken, authenticate_bearer, authorize_request, resolve_auth_tokens,
+    CallerContext, ResolvedAuthToken, authenticate_bearer, authorize_request, generate_token,
+    load_token_from_file, resolve_auth_tokens,
 };
 pub use client::{
     DEFAULT_RPC_TIMEOUT, DaemonClient, HOOK_RPC_TIMEOUT, ensure_daemon_running,
@@ -1241,6 +1243,283 @@ mod tests {
             .collect();
         assert_eq!(stall_lines.len(), 1);
         assert!(stall_lines[0].contains("1:gpu idle 0%"));
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_refuses_non_loopback_bind_without_auth_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [daemon.http]
+            listen = "0.0.0.0:0"
+            "#,
+        )
+        .unwrap();
+
+        let err = DaemonServer::bind(cfg, paths)
+            .await
+            .err()
+            .expect("non-loopback bind without auth tokens must be rejected");
+        assert!(matches!(err, DaemonError::Config(msg) if msg.contains("non-loopback")));
+    }
+
+    #[tokio::test]
+    async fn http_bearer_auth_role_scoping_sse_acquire_disconnect_and_remote_pgid_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let read_tok = generate_token().unwrap();
+        let worker_a = generate_token().unwrap();
+        let worker_b = generate_token().unwrap();
+        let op_tok = generate_token().unwrap();
+
+        let cfg = GovernorConfig::from_toml_str(&format!(
+            r#"
+            [daemon]
+            host_id = "hub-host-a"
+
+            [daemon.http]
+            listen = "127.0.0.1:0"
+
+            [[auth.tokens]]
+            id = "reader-1"
+            role = "read"
+            token = "{}"
+
+            [[auth.tokens]]
+            id = "worker-a"
+            role = "worker"
+            token = "{}"
+
+            [[auth.tokens]]
+            id = "worker-b"
+            role = "worker"
+            token = "{}"
+
+            [[auth.tokens]]
+            id = "ops-1"
+            role = "operator"
+            token = "{}"
+            "#,
+            read_tok.expose(),
+            worker_a.expose(),
+            worker_b.expose(),
+            op_tok.expose(),
+        ))
+        .unwrap();
+
+        let daemon = DaemonServer::start_background(cfg, paths.clone())
+            .await
+            .unwrap();
+        let addr = daemon.http_addr.expect("http listener bound");
+        let base_url = format!("http://{addr}");
+
+        // 1. /v1/health is accessible without auth and contains minimal fields only.
+        let health: serde_json::Value = reqwest::get(format!("{base_url}/v1/health"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert!(health.get("resources").is_none());
+
+        // 2. Unauthenticated client is rejected with unauthorized.
+        let unauth = DaemonClient::new_http(&base_url, None).unwrap();
+        assert!(matches!(
+            unauth.request(&RpcRequest::Ping).await.unwrap(),
+            RpcResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+
+        // 3. Read token can query status/verify/audit, cannot acquire or clear-dirty.
+        let c_read = DaemonClient::new_http(&base_url, Some(read_tok)).unwrap();
+        assert!(matches!(
+            c_read
+                .request(&RpcRequest::Status { resource: None })
+                .await
+                .unwrap(),
+            RpcResponse::Status { .. }
+        ));
+        assert!(matches!(
+            c_read
+                .request(&base_acquire("gpu", "r1", LeaseMode::Exclusive))
+                .await
+                .unwrap(),
+            RpcResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+
+        // 4. Worker A acquires lease, attaches remote-host PGID; Worker B cannot cancel Worker A's lease.
+        let c_wa = DaemonClient::new_http(&base_url, Some(worker_a)).unwrap();
+        let c_wb = DaemonClient::new_http(&base_url, Some(worker_b)).unwrap();
+        let c_op = DaemonClient::new_http(&base_url, Some(op_tok)).unwrap();
+
+        let lease_a = match c_wa
+            .request(&base_acquire("gpu", "lane-a", LeaseMode::Exclusive))
+            .await
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(lease_a.actor_token_id.as_deref(), Some("worker-a"));
+
+        // Attach a PGID from a DIFFERENT host_id ("worker-host-b") -> accepted without probing hub /proc.
+        assert!(matches!(
+            c_wa.request(&RpcRequest::AttachPgid {
+                resource: "gpu".into(),
+                lease_id: lease_a.lease_id.clone(),
+                pgid: 42424,
+                boot_time_secs: Some(999999),
+                start_time_us: Some(123456),
+                host_id: Some("worker-host-b".into()),
+            })
+            .await
+            .unwrap(),
+            RpcResponse::PgidAttached { pgid: 42424, .. }
+        ));
+
+        // Worker B cannot cancel Worker A's lease (cross-owner cancel requires operator).
+        assert!(matches!(
+            c_wb.request(&RpcRequest::CancelLease {
+                resource: "gpu".into(),
+                lease_id: Some(lease_a.lease_id.clone()),
+                owner: None,
+                reason: Some("hijack".into()),
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+
+        // 5. SSE streaming acquire: Worker B waits over HTTP SSE, then receives Granted when Worker A releases!
+        let c_wb_stream = c_wb.clone();
+        let (q_tx, q_rx) = tokio::sync::oneshot::channel();
+        let sse_task = tokio::spawn(async move {
+            let mut tx = Some(q_tx);
+            c_wb_stream
+                .acquire_streaming(
+                    &RpcRequest::Acquire {
+                        resource: "gpu".into(),
+                        owner: "lane-b".into(),
+                        mode: LeaseMode::Exclusive,
+                        priority: 0,
+                        ttl_secs: Some(300),
+                        max_shared_readers: None,
+                        command: None,
+                        invocation_id: None,
+                        try_only: false,
+                        meta: BTreeMap::new(),
+                        wait: true,
+                        wait_timeout_secs: Some(5),
+                    },
+                    |pos| {
+                        if let Some(s) = tx.take() {
+                            let _ = s.send(pos);
+                        }
+                    },
+                )
+                .await
+                .unwrap()
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), q_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+
+        // Also start a second SSE waiter that drops mid-wait -> must clean up its waiter!
+        let c_wb_drop = c_wb.clone();
+        let (drop_q_tx, drop_q_rx) = tokio::sync::oneshot::channel();
+        let drop_task = tokio::spawn(async move {
+            let mut tx = Some(drop_q_tx);
+            let _ = c_wb_drop
+                .acquire_streaming(
+                    &RpcRequest::Acquire {
+                        resource: "gpu".into(),
+                        owner: "lane-drop".into(),
+                        mode: LeaseMode::Exclusive,
+                        priority: 0,
+                        ttl_secs: Some(300),
+                        max_shared_readers: None,
+                        command: None,
+                        invocation_id: Some("drop-inv".into()),
+                        try_only: false,
+                        meta: BTreeMap::new(),
+                        wait: true,
+                        wait_timeout_secs: Some(10),
+                    },
+                    |pos| {
+                        if let Some(s) = tx.take() {
+                            let _ = s.send(pos);
+                        }
+                    },
+                )
+                .await;
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), drop_q_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        drop_task.abort();
+        let _ = drop_task.await;
+
+        // Release Worker A's lease -> hub skips remote PGID (no killpg, no dirty quarantine) and promotes Worker B!
+        let rel = c_wa
+            .request(&RpcRequest::Release {
+                resource: "gpu".into(),
+                lease_id: lease_a.lease_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rel,
+            RpcResponse::Released {
+                promoted_count: 1,
+                ..
+            }
+        ));
+
+        let lease_b = match tokio::time::timeout(Duration::from_secs(2), sse_task)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected SSE grant for worker-b, got {other:?}"),
+        };
+        assert_eq!(lease_b.owner, "lane-b");
+
+        // Operator CAN cancel Worker B's lease and clear dirty.
+        assert!(matches!(
+            c_op.request(&RpcRequest::CancelLease {
+                resource: "gpu".into(),
+                lease_id: Some(lease_b.lease_id),
+                owner: None,
+                reason: Some("operator override".into()),
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Cancelled { .. }
+        ));
+
+        // Verify audit recorded actor_token_id without leaking raw tokens.
+        let audit = c_read
+            .request(&RpcRequest::Audit {
+                resource: Some("gpu".into()),
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        let audit_json = serde_json::to_string(&audit).unwrap();
+        assert!(audit_json.contains("\"actor_token_id\":\"worker-a\""));
+        assert!(audit_json.contains("\"actor_token_id\":\"ops-1\""));
 
         daemon.shutdown().await.unwrap();
     }

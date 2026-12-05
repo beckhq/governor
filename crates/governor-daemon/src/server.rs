@@ -1,6 +1,7 @@
 use crate::DaemonError;
 use crate::auth::{CallerContext, ResolvedAuthToken, authorize_request, resolve_auth_tokens};
 use crate::hooks::{HookContext, HookEvent, run_hook};
+use crate::http::{HttpListenerBinding, bind_http_listener, serve_http};
 use crate::paths::{RuntimePaths, load_config, resolve_host_id};
 use crate::reaper::{reap_tracked_pgids_for_host, validate_pgid_attachment_for_host};
 use crate::storage::{
@@ -16,6 +17,7 @@ use governor_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -129,6 +131,9 @@ pub(crate) struct DaemonShared {
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) auth_tokens: RwLock<Vec<ResolvedAuthToken>>,
     pub(crate) host_id: String,
+    pub(crate) http_bound_addr: Option<SocketAddr>,
+    pub(crate) http_tls_enabled: bool,
+    pub(crate) http_non_loopback: bool,
     pub(crate) paths: RuntimePaths,
     pub(crate) audit_log: AuditLog,
     pub(crate) started_at: Instant,
@@ -346,6 +351,7 @@ impl DaemonShared {
 /// Handle returned by [`DaemonServer::start_background`] for embedded/in-process tests and benchmarks.
 pub struct RunningDaemon {
     pub paths: RuntimePaths,
+    pub http_addr: Option<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     hook_tracker: Arc<TaskTracker>,
     join_handle: tokio::task::JoinHandle<Result<(), DaemonError>>,
@@ -366,9 +372,10 @@ impl RunningDaemon {
     }
 }
 
-/// Local Unix domain socket Governor daemon server.
+/// Local Unix domain socket + optional HTTP/HTTPS Governor daemon server.
 pub struct DaemonServer {
     listener: UnixListener,
+    http_binding: Option<HttpListenerBinding>,
     shared: Arc<DaemonShared>,
     shutdown_rx: watch::Receiver<bool>,
     _state_lock: StateDirLock,
@@ -392,6 +399,12 @@ impl DaemonServer {
             .map_err(|e| DaemonError::Config(e.to_string()))?;
         let auth_tokens = resolve_auth_tokens(&config)?;
         let host_id = resolve_host_id(&config);
+        let http_binding = bind_http_listener(&config, !auth_tokens.is_empty()).await?;
+        let http_bound_addr = http_binding.as_ref().map(|b| b.local_addr);
+        let http_tls_enabled = http_binding
+            .as_ref()
+            .is_some_and(|b| b.tls_acceptor.is_some());
+        let http_non_loopback = http_binding.as_ref().is_some_and(|b| b.is_non_loopback);
 
         // Acquire exclusive state-dir lock BEFORE inspecting socket or loading state.
         // StateDirLock::acquire strictly verifies `state_dir` is owned and mode 0700.
@@ -432,6 +445,9 @@ impl DaemonServer {
             config_path,
             auth_tokens: RwLock::new(auth_tokens),
             host_id,
+            http_bound_addr,
+            http_tls_enabled,
+            http_non_loopback,
             audit_log,
             paths,
             started_at: Instant::now(),
@@ -446,6 +462,7 @@ impl DaemonServer {
 
         Ok(Self {
             listener,
+            http_binding,
             shared,
             shutdown_rx,
             _state_lock: state_lock,
@@ -456,6 +473,14 @@ impl DaemonServer {
     pub async fn run(mut self) -> Result<(), DaemonError> {
         // Resume any pending PGID reaps persisted prior to a crash/restart before serving traffic.
         recover_pending_reaps(Arc::clone(&self.shared)).await;
+
+        let http_handle = self.http_binding.take().map(|binding| {
+            let http_shared = Arc::clone(&self.shared);
+            let http_shutdown = self.shutdown_rx.clone();
+            tokio::spawn(async move {
+                serve_http(binding, http_shared, http_shutdown).await;
+            })
+        });
 
         let sweep_shared = Arc::clone(&self.shared);
         let mut sweep_shutdown = self.shutdown_rx.clone();
@@ -525,8 +550,11 @@ impl DaemonServer {
             }
         }
 
-        // Quiesce sweeper, all in-flight connection handlers, and all background hooks BEFORE
-        // performing final durable cleanup and releasing `self._state_lock`.
+        // Quiesce HTTP server, sweeper, all in-flight connection handlers, and all background hooks
+        // BEFORE performing final durable cleanup and releasing `self._state_lock`.
+        if let Some(handle) = http_handle {
+            let _ = handle.await;
+        }
         let _ = sweep_handle.await;
         self.shared.conn_tracker.wait_idle().await;
         self.shared.hook_tracker.wait_idle().await;
@@ -600,11 +628,13 @@ impl DaemonServer {
         paths: RuntimePaths,
     ) -> Result<RunningDaemon, DaemonError> {
         let server = Self::bind_with_config_path(config, config_path, paths.clone()).await?;
+        let http_addr = server.shared.http_bound_addr;
         let shutdown_tx = server.shared.shutdown_tx.clone();
         let hook_tracker = Arc::clone(&server.shared.hook_tracker);
         let join_handle = tokio::spawn(async move { server.run().await });
         Ok(RunningDaemon {
             paths,
+            http_addr,
             shutdown_tx,
             hook_tracker,
             join_handle,
@@ -882,13 +912,24 @@ pub(crate) async fn dispatch_rpc(
     match req {
         RpcRequest::Ping => {
             let cfg = shared.config_snapshot();
+            let http_listen = shared
+                .http_bound_addr
+                .map(|addr| {
+                    let scheme = if shared.http_tls_enabled {
+                        "https"
+                    } else {
+                        "http"
+                    };
+                    format!("{scheme}://{addr}")
+                })
+                .or(cfg.daemon.http.listen);
             RpcResponse::Pong {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 socket: shared.paths.socket_path.display().to_string(),
                 state_dir: shared.paths.state_dir.display().to_string(),
                 uptime_secs: shared.started_at.elapsed().as_secs(),
-                http_listen: cfg.daemon.http.listen,
+                http_listen,
             }
         }
         RpcRequest::Shutdown => {
@@ -1774,6 +1815,12 @@ async fn handle_reload_config(
             };
         }
     };
+    if shared.http_non_loopback && new_tokens.is_empty() {
+        return RpcResponse::Error {
+            code: "config_reload_failed".to_string(),
+            message: "refusing reload that removes all [[auth.tokens]] while bound to a non-loopback HTTP listener".to_string(),
+        };
+    }
 
     let old_config = shared.config_snapshot();
     let mut warnings = Vec::new();
