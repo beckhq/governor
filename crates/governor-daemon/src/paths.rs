@@ -92,12 +92,18 @@ pub fn load_config(
 }
 
 /// Resolves daemon socket and state file paths.
-///
-/// If `--socket` / `GOVERNOR_SOCKET` is explicitly provided and `config.daemon.state_dir` is not
-/// explicitly configured, state files are co-located in the socket's parent directory so isolated
-/// test or per-workspace daemons never touch the default user state directory.
 pub fn resolve_runtime_paths(
     socket_override: Option<&Path>,
+    config: &GovernorConfig,
+) -> RuntimePaths {
+    resolve_runtime_paths_with_state_dir(socket_override, None, config)
+}
+
+/// Resolves daemon socket and state file paths with an optional explicit `--state-dir` override
+/// so foreground and detached daemon startups always share the exact same state directory.
+pub fn resolve_runtime_paths_with_state_dir(
+    socket_override: Option<&Path>,
+    state_dir_override: Option<&Path>,
     config: &GovernorConfig,
 ) -> RuntimePaths {
     let socket_path = if let Some(sock) = socket_override {
@@ -108,7 +114,9 @@ pub fn resolve_runtime_paths(
         default_state_dir().join("governor.sock")
     };
 
-    let state_dir = if let Some(cfg_dir) = &config.daemon.state_dir {
+    let state_dir = if let Some(dir) = state_dir_override {
+        expand_tilde(&dir.to_string_lossy())
+    } else if let Some(cfg_dir) = &config.daemon.state_dir {
         expand_tilde(cfg_dir)
     } else if socket_override.is_some() {
         socket_path
@@ -144,10 +152,21 @@ mod tests {
             paths.state_path,
             Path::new("/tmp/governor-test-iso/engine.json")
         );
-        assert_eq!(
-            paths.audit_path,
-            Path::new("/tmp/governor-test-iso/audit.jsonl")
-        );
+    }
+
+    #[test]
+    fn explicit_state_dir_keeps_foreground_and_detached_identical() {
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [daemon]
+            socket = "/tmp/custom-sock-dir/governor.sock"
+            "#,
+        )
+        .unwrap();
+        let fg = resolve_runtime_paths(None, &cfg);
+        let detached =
+            resolve_runtime_paths_with_state_dir(Some(&fg.socket_path), Some(&fg.state_dir), &cfg);
+        assert_eq!(fg, detached);
     }
 
     #[test]

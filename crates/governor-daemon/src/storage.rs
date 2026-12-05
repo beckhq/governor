@@ -1,6 +1,6 @@
 use governor_core::AuditEvent;
 use governor_engine::EngineState;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,42 +14,154 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("unsafe filesystem path `{0}`: {1}")]
+    UnsafePath(PathBuf, String),
+    #[error("state directory `{0}` is already locked by another daemon")]
+    StateLocked(PathBuf),
 }
 
-/// Ensures `dir` exists with mode `0700` on Unix.
+/// Exclusive OS file lock held for the full lifetime of a Governor daemon instance so two
+/// daemons can never share a state directory or race on socket replacement.
+#[derive(Debug)]
+pub struct StateDirLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl StateDirLock {
+    pub fn acquire(state_dir: &Path) -> Result<Self, StorageError> {
+        ensure_private_dir(state_dir)?;
+        let lock_path = state_dir.join("daemon.lock");
+        reject_symlink_if_exists(&lock_path)?;
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+
+        let file = opts.open(&lock_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `file` holds a valid open file descriptor; `LOCK_EX | LOCK_NB` is non-blocking.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Err(StorageError::StateLocked(state_dir.to_path_buf()));
+                }
+                return Err(StorageError::Io(err));
+            }
+        }
+
+        Ok(Self {
+            _file: file,
+            path: lock_path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn reject_symlink_if_exists(path: &Path) -> Result<(), StorageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(StorageError::UnsafePath(
+            path.to_path_buf(),
+            "refusing to follow symlink".to_string(),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(StorageError::Io(err)),
+    }
+}
+
+/// Ensures `dir` exists as a real (non-symlink) directory. Sets mode `0700` when created
+/// without clobbering permissions on pre-existing shared directories (e.g. `/tmp`).
 pub fn ensure_private_dir(dir: &Path) -> Result<(), StorageError> {
-    fs::create_dir_all(dir)?;
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::UnsafePath(
+                    dir.to_path_buf(),
+                    "directory path is a symlink".to_string(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(StorageError::UnsafePath(
+                    dir.to_path_buf(),
+                    "path exists and is not a directory".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(StorageError::Io(err)),
+    }
+}
+
+fn sync_parent_dir(parent: &Path) -> Result<(), StorageError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
     }
     Ok(())
 }
 
-/// Atomically writes `bytes` (`write temp -> fsync -> rename`) with mode `0600` inside a `0700` dir.
+/// Atomically writes `bytes` (`create_new temp -> write -> fsync -> rename -> fsync parent dir`)
+/// with mode `0600` inside a verified private directory, rejecting symlinks.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_private_dir(parent)?;
+    reject_symlink_if_exists(path)?;
 
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
 
     let mut file = opts.open(&tmp_path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::Io(err));
+    }
     drop(file);
 
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StorageError::Io(err));
+    }
+    sync_parent_dir(parent)?;
     Ok(())
 }
 
@@ -61,6 +173,7 @@ pub fn save_engine_state(path: &Path, state: &EngineState) -> Result<(), Storage
 
 /// Loads previously persisted engine state, returning `Default` when the file does not exist yet.
 pub fn load_engine_state(path: &Path) -> Result<EngineState, StorageError> {
+    reject_symlink_if_exists(path)?;
     if !path.exists() {
         return Ok(EngineState::default());
     }
@@ -79,7 +192,7 @@ pub fn read_pid_file(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
 }
 
-/// Append-only JSONL audit log with private (`0600`) file permissions.
+/// Append-only JSONL audit log with private (`0600`) file permissions and symlink rejection.
 #[derive(Debug, Clone)]
 pub struct AuditLog {
     path: PathBuf,
@@ -101,20 +214,38 @@ impl AuditLog {
         if let Some(parent) = self.path.parent() {
             ensure_private_dir(parent)?;
         }
+        reject_symlink_if_exists(&self.path)?;
 
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
 
         let mut file = opts.open(&self.path)?;
-        for event in events {
-            let line = serde_json::to_string(event)?;
-            writeln!(file, "{line}")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(StorageError::UnsafePath(
+                    self.path.clone(),
+                    "audit path is not a regular file".to_string(),
+                ));
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+            }
         }
+
+        let mut buf = String::new();
+        for event in events {
+            buf.push_str(&serde_json::to_string(event)?);
+            buf.push('\n');
+        }
+        file.write_all(buf.as_bytes())?;
         file.sync_data()?;
         Ok(())
     }
@@ -125,6 +256,7 @@ impl AuditLog {
         resource: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AuditEvent>, StorageError> {
+        reject_symlink_if_exists(&self.path)?;
         if !self.path.exists() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -152,6 +284,16 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn state_dir_lock_prevents_duplicate_daemon_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+
+        let _lock1 = StateDirLock::acquire(&state_dir).unwrap();
+        let err = StateDirLock::acquire(&state_dir).unwrap_err();
+        assert!(matches!(err, StorageError::StateLocked(_)));
+    }
+
+    #[test]
     fn atomic_state_roundtrip_preserves_monotonic_fence_and_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("state").join("engine.json");
@@ -167,6 +309,9 @@ mod tests {
                 ttl_secs: 600,
                 max_shared_readers: None,
                 command: None,
+                invocation_id: None,
+                try_only: false,
+                transient: false,
                 meta: BTreeMap::new(),
             })
             .unwrap();
@@ -235,5 +380,18 @@ mod tests {
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[0].resource, "other");
         assert_eq!(limited[1].resource, "local-pg");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_targets_for_state_and_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        fs::write(&target, "keep").unwrap();
+        let link = dir.path().join("state.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = write_atomic_private(&link, b"{}").unwrap_err();
+        assert!(matches!(err, StorageError::UnsafePath(_, _)));
     }
 }

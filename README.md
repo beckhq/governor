@@ -6,7 +6,7 @@ Git worktrees isolate source files, but parallel coding agents still collide on 
 
 Governor replaces ad-hoc `flock` wrappers and expensive coordinator-LLM "traffic cop" ping-pong with deterministic **named-lane TTL leases**, **shared/exclusive RW locks**, **zero-config `--max N` counting semaphores**, **strictly monotonic fencing tokens**, **pluggable shell hooks**, and **strict PGID-only process reaping**.
 
-> **Status:** `v0.1.0` local-daemon PoC implemented (Unix domain socket IPC, atomic `0600`/`0700` state + JSONL audit store, strict PGID-only reaper, bounded shell hook runner, CLI + built-in `governor bench`). See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for crate boundaries and safety invariants.
+> **Status:** `v0.1.1` hardened local daemon (Unix domain socket IPC, `flock` single-daemon state lock, atomic `0600`/`0700` state + JSONL audit store, boot/start-time verified PGID-only reaper with durable reap barrier, bounded shell hook runner, CLI + built-in `governor bench`). See [`ARCHITECTURE.md`](./ARCHITECTURE.md) for crate boundaries and safety invariants.
 
 ---
 
@@ -29,7 +29,7 @@ governor run -r build-checkout --mode shared -- ./scripts/typecheck.sh
 governor run -r build-checkout --wait-timeout 60s -- make check
 ```
 
-`governor run` automatically heartbeats/renews the lease across long runs, exports `GOVERNOR_RESOURCE`, `GOVERNOR_LEASE_ID`, `GOVERNOR_FENCE`, `GOVERNOR_OWNER`, and `GOVERNOR_MODE` into the child environment, isolates the child in its own POSIX process group (`setpgid`), registers the PGID with the daemon, reaps only that PGID on timeout/signal/cancellation, and runs any configured `postcondition` hook before releasing cleanly.
+`governor run` automatically heartbeats/renews the lease across long runs (and fails closed by stopping the child PGID if the lease is lost or expires), exports `GOVERNOR_RESOURCE`, `GOVERNOR_LEASE_ID`, `GOVERNOR_FENCE`, `GOVERNOR_OWNER`, and `GOVERNOR_MODE` into the child environment, isolates the child in its own POSIX process group (`setpgid`), registers the PGID (with boot/start-time identity) with the daemon, reaps only that PGID on timeout/signal/cancellation, and runs any configured `postcondition` hook before releasing cleanly. Only the executable basename is recorded in daemon state by default (pass `--label <name>` to attach a custom non-sensitive label), and `--no-wait` returns exit code `75` immediately without enqueueing when the resource is busy.
 
 ### Tier 2 — Power Dive (Multi-Turn Async Agent Leases)
 Built for multi-turn agent lanes whose work spans multiple LLM turns, shell calls, and background jobs:

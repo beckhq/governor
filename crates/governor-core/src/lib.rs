@@ -12,9 +12,12 @@ pub use secret::SecretString;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
+
+/// Upper bound on representable lease TTLs (365 days) to prevent Chrono overflow panics.
+pub const MAX_SUPPORTED_TTL_SECS: u64 = 365 * 86_400;
 
 /// Lock mode for a resource lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +53,17 @@ impl fmt::Display for FenceToken {
     }
 }
 
+/// Recorded POSIX process group identity anchored to host boot time and process start time
+/// so stale PGIDs are never reaped after PID reuse or machine reboot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedPgid {
+    pub pgid: i32,
+    #[serde(default)]
+    pub boot_time_secs: Option<u64>,
+    #[serde(default)]
+    pub start_time_us: Option<u64>,
+}
+
 /// An active lease held by a logical owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {
@@ -63,9 +77,13 @@ pub struct Lease {
     #[serde(default)]
     pub pgids: Vec<i32>,
     #[serde(default)]
+    pub tracked_pgids: Vec<TrackedPgid>,
+    #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
     pub max_shared_readers: Option<usize>,
+    #[serde(default)]
+    pub invocation_id: Option<String>,
     #[serde(default)]
     pub meta: BTreeMap<String, String>,
 }
@@ -84,6 +102,11 @@ pub struct Waiter {
     #[serde(default)]
     pub max_shared_readers: Option<usize>,
     #[serde(default)]
+    pub invocation_id: Option<String>,
+    /// True for blocking `acquire`/`run` waiters that should not survive daemon shutdown.
+    #[serde(default)]
+    pub transient: bool,
+    #[serde(default)]
     pub meta: BTreeMap<String, String>,
 }
 
@@ -94,6 +117,7 @@ pub enum ResourceStatusKind {
     Idle,
     HeldShared,
     HeldExclusive,
+    Reaping,
     Dirty,
 }
 
@@ -103,6 +127,7 @@ impl fmt::Display for ResourceStatusKind {
             Self::Idle => f.write_str("idle"),
             Self::HeldShared => f.write_str("held_shared"),
             Self::HeldExclusive => f.write_str("held_exclusive"),
+            Self::Reaping => f.write_str("reaping"),
             Self::Dirty => f.write_str("dirty"),
         }
     }
@@ -152,6 +177,44 @@ pub struct AuditEvent {
     pub detail: Option<String>,
 }
 
+/// Sanitizes a user metadata key into a valid `GOVERNOR_META_<KEY>` suffix.
+///
+/// Maps non-ASCII-alphanumeric bytes to `_`, collapses to uppercase, and returns `None` if empty.
+pub fn sanitize_meta_key(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Validates metadata keys for empty sanitizations and normalization collisions (e.g. `a-b` vs `a_b`).
+pub fn validate_meta_keys(
+    meta: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, GovernorError> {
+    let mut seen = BTreeSet::new();
+    let mut pairs = Vec::with_capacity(meta.len());
+    for (k, v) in meta {
+        let Some(clean) = sanitize_meta_key(k) else {
+            return Err(GovernorError::InvalidMetaKey(k.clone()));
+        };
+        if !seen.insert(clean.clone()) {
+            return Err(GovernorError::DuplicateMetaKey(clean));
+        }
+        pairs.push((clean, v.clone()));
+    }
+    Ok(pairs)
+}
+
 /// Core errors returned by the Governor domain & engine layers.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GovernorError {
@@ -163,6 +226,8 @@ pub enum GovernorError {
     ResourceDirty(String, String),
     #[error("lease `{0}` not found on resource `{1}`")]
     LeaseNotFound(String, String),
+    #[error("lease `{0}` on resource `{1}` has expired")]
+    LeaseExpired(String, String),
     #[error("owner `{0}` already holds or is queued for resource `{1}` with conflicting mode")]
     ConflictingMode(String, String),
     #[error("waiter `{0}` not found in queue for resource `{1}`")]
@@ -173,4 +238,43 @@ pub enum GovernorError {
     InvalidMaxShared(usize),
     #[error("invalid duration `{0}` (expected seconds or units like 30s, 10m, 1h)")]
     InvalidDuration(String),
+    #[error("invalid metadata key `{0}` (no ASCII alphanumeric characters)")]
+    InvalidMetaKey(String),
+    #[error("metadata keys collide after normalization to `GOVERNOR_META_{0}`")]
+    DuplicateMetaKey(String),
+    #[error("fence token counter exhausted on resource `{0}`")]
+    FenceExhausted(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_key_validation_detects_collisions_and_empty_keys() {
+        let ok = BTreeMap::from([
+            ("thread-id".into(), "t1".into()),
+            ("pr".into(), "42".into()),
+        ]);
+        let pairs = validate_meta_keys(&ok).unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                ("PR".to_string(), "42".to_string()),
+                ("THREAD_ID".to_string(), "t1".to_string())
+            ]
+        );
+
+        let collide = BTreeMap::from([("a-b".into(), "1".into()), ("a_b".into(), "2".into())]);
+        assert_eq!(
+            validate_meta_keys(&collide).unwrap_err(),
+            GovernorError::DuplicateMetaKey("A_B".to_string())
+        );
+
+        let empty = BTreeMap::from([("---".into(), "1".into())]);
+        assert_eq!(
+            validate_meta_keys(&empty).unwrap_err(),
+            GovernorError::InvalidMetaKey("---".to_string())
+        );
+    }
 }

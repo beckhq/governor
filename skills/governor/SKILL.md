@@ -20,9 +20,12 @@ Use `governor` whenever multiple agents or background jobs share a resource that
   # Shared read-only access (lint, typecheck, read-only test suite)
   governor run -r <resource> --mode shared -- <command...>
 
-  # Fail fast or bound wait time in the queue
+  # Fail fast (exit 75 without enqueueing) or bound wait time in the queue
   governor run -r <resource> --wait-timeout 60s -- <command...>
   governor run -r <resource> --no-wait -- <command...>
+
+  # Optional non-sensitive label for status output (only executable basename is stored by default)
+  governor run -r <resource> --label "integration-suite" -- <command...>
   ```
 - **Multi-turn agent lane (Tier 2 — Dive):** Acquire or enqueue a named-lane TTL lease so your lock survives across turns and background tool invocations:
   ```bash
@@ -53,7 +56,7 @@ Use `governor` whenever multiple agents or background jobs share a resource that
    If `verify` exits non-zero, **stop immediately** — your lease has expired or been superseded.
 4. **Never use `pkill` to cancel jobs:** Use `governor cancel -r <resource> --owner <lane-id>` (or `--lease <lease-id>`) so Governor reaps only the tracked child PGIDs cleanly.
 5. **Respect `dirty` states:** If `release` fails a resource `postcondition` hook — or if an `exclusive` lease expires/cancels on a resource with a `postcondition` or `quarantine_on_expire = true` — fix the underlying state (for example, restore a clean checkout or reset the test fixture) before clearing dirty quarantine (`governor clear-dirty -r <resource>`).
-6. **Inspect before acting:** Use `governor ls` (alias for `governor status`) or `governor status --json` to view current holders, active fence tokens, commands, and queue depth.
+6. **Inspect before acting:** Use `governor ls` (alias for `governor status`) or `governor status --json` to view current holders, active fence tokens, commands, `reaping` / `dirty` status, and queue depth. Pass `--state-dir <path>` / `GOVERNOR_STATE_DIR` (in addition to `--socket`) when running isolated daemon instances.
 
 ## 3. Coordinator, Audit & Daemon Controls
 

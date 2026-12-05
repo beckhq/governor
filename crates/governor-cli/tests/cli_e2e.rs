@@ -173,3 +173,85 @@ fn cli_end_to_end_run_exports_env_verifies_fence_and_tier2_lifecycle() {
     let dstop = governor(&socket).args(["daemon", "stop"]).output().unwrap();
     assert!(dstop.status.success());
 }
+
+#[test]
+fn cli_run_no_wait_does_not_enqueue_and_hides_cli_args_from_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("e2e-run.sock");
+    let _guard = DaemonGuard {
+        bin: env!("CARGO_BIN_EXE_governor").to_string(),
+        socket: socket.clone(),
+    };
+
+    let acq = governor(&socket)
+        .args([
+            "--json",
+            "acquire",
+            "-r",
+            "display",
+            "--owner",
+            "lane:holder",
+            "--no-wait",
+        ])
+        .output()
+        .unwrap();
+    assert!(acq.status.success());
+    let acq_json: serde_json::Value = serde_json::from_slice(&acq.stdout).unwrap();
+    let lease_id = acq_json["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    // `governor run --no-wait` must exit 75 and leave queue empty (no ghost waiter!).
+    let busy = governor(&socket)
+        .args([
+            "run",
+            "-r",
+            "display",
+            "--owner",
+            "lane:holder",
+            "--no-wait",
+            "--",
+            "echo",
+            "should-not-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(busy.status.code(), Some(75));
+
+    let qls = governor(&socket)
+        .args(["--json", "queue", "ls", "-r", "display"])
+        .output()
+        .unwrap();
+    let qls_json: serde_json::Value = serde_json::from_slice(&qls.stdout).unwrap();
+    assert!(qls_json["waiters"].as_array().unwrap().is_empty());
+
+    let rel = governor(&socket)
+        .args(["release", "-r", "display", "--lease", &lease_id])
+        .output()
+        .unwrap();
+    assert!(rel.status.success());
+
+    let bin = env!("CARGO_BIN_EXE_governor");
+    let check_cmd = format!(
+        "\"{bin}\" --socket \"{}\" --json status -r display",
+        socket.display()
+    );
+    let out = governor(&socket)
+        .args([
+            "run",
+            "-r",
+            "display",
+            "--owner",
+            "lane:secret-test",
+            "--",
+            "sh",
+            "-c",
+            &check_cmd,
+            "--",
+            "SUPER_SECRET_TOKEN_12345",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("SUPER_SECRET_TOKEN_12345"));
+    assert!(stdout.contains("\"command\": \"sh\""));
+}

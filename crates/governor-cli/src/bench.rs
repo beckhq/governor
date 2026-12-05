@@ -20,15 +20,17 @@ pub struct PhaseMetrics {
     pub failed_ops: usize,
     pub collision_rate_pct: f64,
     pub wall_time_ms: u64,
-    pub peak_rss_kb: u64,
+    pub process_peak_rss_kb: u64,
     pub fences_minted: u64,
-    pub avg_acquire_release_ms: f64,
+    pub avg_queue_and_ipc_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SharedPoolCheck {
     pub workers: usize,
     pub max_cap: usize,
+    pub completed_workers: usize,
+    pub failed_workers: usize,
     pub peak_observed_concurrency: usize,
     pub cap_respected: bool,
     pub wall_time_ms: u64,
@@ -114,6 +116,14 @@ pub async fn run_bench(
         print_table(&report);
     }
 
+    if report.guarded.failed_ops > 0
+        || report.guarded.lost_updates > 0
+        || report.guarded.torn_reads_or_corruptions > 0
+        || !report.shared_pool.cap_respected
+    {
+        return ExitCode::from(1);
+    }
+
     ExitCode::SUCCESS
 }
 
@@ -141,7 +151,6 @@ fn execute_fixture_step(
     let artifact_path = dir.join("artifact.bin");
     let wal_path = dir.join("wal.log");
 
-    // 1. Read shared state + derived artifact and verify cross-file consistency.
     let raw_state = fs::read(&state_path).map_err(|e| format!("read state: {e}"))?;
     let state: FixtureState =
         serde_json::from_slice(&raw_state).map_err(|e| format!("corrupt state json: {e}"))?;
@@ -154,20 +163,17 @@ fn execute_fixture_step(
         ));
     }
 
-    // 2. Deterministic CPU-bound compute + overlap window (mirrors build/test/migration step).
     let spin_digest = burn_cpu_ms(
         work_ms,
         state.seq as u64 ^ (worker_id as u64) ^ (iter as u64),
     );
 
-    // 3. Non-atomic multi-file write (artifact first, then manifest, then WAL).
     let next_seq = state.seq + 1;
     let writer_label = format!("worker-{worker_id}-op-{iter}-{spin_digest:04x}");
     let next_payload = build_artifact_payload(next_seq, &writer_label);
     let next_checksum = fnv1a64(&next_payload);
 
     fs::write(&artifact_path, &next_payload).map_err(|e| format!("write artifact: {e}"))?;
-    // Brief inter-file gap exposes classic torn-read window across artifact/manifest updates.
     std::thread::sleep(Duration::from_millis(2));
     let next_state = FixtureState {
         seq: next_seq,
@@ -224,11 +230,12 @@ async fn run_unguarded_phase(workers: usize, iterations: usize, work_ms: u64) ->
     let lost_updates = total_ops.saturating_sub(observed_final_seq);
     let torn = corruptions.load(Ordering::Relaxed);
     let failed = failed_ops.load(Ordering::Relaxed);
-    let affected = (lost_updates + torn).min(total_ops);
+    // Avoid double-counting overlapping failure categories: at least max(lost_updates, failed) ops were compromised.
+    let compromised = lost_updates.max(failed).min(total_ops);
     let collision_rate_pct = if total_ops == 0 {
         0.0
     } else {
-        (affected as f64 / total_ops as f64) * 100.0
+        (compromised as f64 / total_ops as f64) * 100.0
     };
 
     PhaseMetrics {
@@ -240,9 +247,9 @@ async fn run_unguarded_phase(workers: usize, iterations: usize, work_ms: u64) ->
         failed_ops: failed,
         collision_rate_pct: round2(collision_rate_pct),
         wall_time_ms,
-        peak_rss_kb: current_peak_rss_kb(),
+        process_peak_rss_kb: current_peak_rss_kb(),
         fences_minted: 0,
-        avg_acquire_release_ms: 0.0,
+        avg_queue_and_ipc_ms: 0.0,
     }
 }
 
@@ -290,6 +297,8 @@ async fn run_guarded_phase(
                             ttl_secs: Some(120),
                             max_shared_readers: None,
                             command: Some("bench-step".to_string()),
+                            invocation_id: Some(format!("bench-{w}-{i}")),
+                            try_only: false,
                             meta: BTreeMap::new(),
                             wait: true,
                             wait_timeout_secs: Some(120),
@@ -306,7 +315,6 @@ async fn run_guarded_phase(
                     }
                 };
 
-                // Verify fencing token before mutating shared fixture.
                 let verify_ok = matches!(
                     client
                         .request(&RpcRequest::Verify {
@@ -318,6 +326,12 @@ async fn run_guarded_phase(
                 );
                 if !verify_ok {
                     failed_ops.fetch_add(1, Ordering::Relaxed);
+                    let _ = client
+                        .request(&RpcRequest::Release {
+                            resource: "bench-fixture".to_string(),
+                            lease_id: lease.lease_id,
+                        })
+                        .await;
                     continue;
                 }
 
@@ -336,12 +350,17 @@ async fn run_guarded_phase(
                     }
                 }
 
-                let _ = client
-                    .request(&RpcRequest::Release {
-                        resource: "bench-fixture".to_string(),
-                        lease_id: lease.lease_id,
-                    })
-                    .await;
+                if !matches!(
+                    client
+                        .request(&RpcRequest::Release {
+                            resource: "bench-fixture".to_string(),
+                            lease_id: lease.lease_id,
+                        })
+                        .await,
+                    Ok(RpcResponse::Released { .. })
+                ) {
+                    failed_ops.fetch_add(1, Ordering::Relaxed);
+                }
                 let total_step = acq_start.elapsed().saturating_sub(work_elapsed);
                 overhead_us.fetch_add(total_step.as_micros() as usize, Ordering::Relaxed);
             }
@@ -375,13 +394,13 @@ async fn run_guarded_phase(
     let lost_updates = total_ops.saturating_sub(observed_final_seq);
     let torn = corruptions.load(Ordering::Relaxed);
     let failed = failed_ops.load(Ordering::Relaxed);
-    let affected = (lost_updates + torn + failed).min(total_ops);
+    let compromised = lost_updates.max(failed).max(torn).min(total_ops);
     let collision_rate_pct = if total_ops == 0 {
         0.0
     } else {
-        (affected as f64 / total_ops as f64) * 100.0
+        (compromised as f64 / total_ops as f64) * 100.0
     };
-    let avg_acquire_release_ms = if total_ops == 0 {
+    let avg_queue_and_ipc_ms = if total_ops == 0 {
         0.0
     } else {
         (overhead_us.load(Ordering::Relaxed) as f64 / total_ops as f64) / 1000.0
@@ -396,9 +415,9 @@ async fn run_guarded_phase(
         failed_ops: failed,
         collision_rate_pct: round2(collision_rate_pct),
         wall_time_ms,
-        peak_rss_kb: current_peak_rss_kb(),
+        process_peak_rss_kb: current_peak_rss_kb(),
         fences_minted,
-        avg_acquire_release_ms: round2(avg_acquire_release_ms),
+        avg_queue_and_ipc_ms: round2(avg_queue_and_ipc_ms),
     })
 }
 
@@ -417,6 +436,8 @@ async fn run_shared_pool_phase(
 
     let active_now = Arc::new(AtomicUsize::new(0));
     let peak_active = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
     let start = Instant::now();
 
     let mut handles = Vec::with_capacity(workers);
@@ -424,6 +445,8 @@ async fn run_shared_pool_phase(
         let client = client.clone();
         let active_now = Arc::clone(&active_now);
         let peak_active = Arc::clone(&peak_active);
+        let completed = Arc::clone(&completed);
+        let failed = Arc::clone(&failed);
         handles.push(tokio::spawn(async move {
             let resp = client
                 .acquire_streaming(
@@ -435,6 +458,8 @@ async fn run_shared_pool_phase(
                         ttl_secs: Some(60),
                         max_shared_readers: Some(max_cap),
                         command: Some("bench-shared".to_string()),
+                        invocation_id: Some(format!("pool-{w}")),
+                        try_only: false,
                         meta: BTreeMap::new(),
                         wait: true,
                         wait_timeout_secs: Some(60),
@@ -443,17 +468,29 @@ async fn run_shared_pool_phase(
                 )
                 .await;
 
-            if let Ok(RpcResponse::Granted { lease }) = resp {
-                let cur = active_now.fetch_add(1, Ordering::SeqCst) + 1;
-                peak_active.fetch_max(cur, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(work_ms.max(10))).await;
-                active_now.fetch_sub(1, Ordering::SeqCst);
-                let _ = client
-                    .request(&RpcRequest::Release {
-                        resource: "cpu-pool".to_string(),
-                        lease_id: lease.lease_id,
-                    })
-                    .await;
+            match resp {
+                Ok(RpcResponse::Granted { lease }) => {
+                    let cur = active_now.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_active.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(work_ms.max(10))).await;
+                    active_now.fetch_sub(1, Ordering::SeqCst);
+                    if matches!(
+                        client
+                            .request(&RpcRequest::Release {
+                                resource: "cpu-pool".to_string(),
+                                lease_id: lease.lease_id,
+                            })
+                            .await,
+                        Ok(RpcResponse::Released { .. })
+                    ) {
+                        completed.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        failed.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                _ => {
+                    failed.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }));
     }
@@ -465,11 +502,15 @@ async fn run_shared_pool_phase(
     daemon.shutdown().await.map_err(|e| e.to_string())?;
 
     let peak = peak_active.load(Ordering::SeqCst);
+    let done = completed.load(Ordering::SeqCst);
+    let errs = failed.load(Ordering::SeqCst);
     Ok(SharedPoolCheck {
         workers,
         max_cap,
+        completed_workers: done,
+        failed_workers: errs,
         peak_observed_concurrency: peak,
-        cap_respected: peak <= max_cap && peak > 0,
+        cap_respected: done == workers && errs == 0 && peak <= max_cap && peak > 0,
         wall_time_ms,
     })
 }
@@ -585,7 +626,7 @@ fn print_table(r: &BenchReport) {
     );
     println!(
         "{:<28} {:>19} KB {:>19} KB",
-        "Peak RSS", r.unguarded.peak_rss_kb, r.guarded.peak_rss_kb
+        "Process peak RSS", r.unguarded.process_peak_rss_kb, r.guarded.process_peak_rss_kb
     );
     println!(
         "{:<28} {:>22} {:>22}",
@@ -593,8 +634,10 @@ fn print_table(r: &BenchReport) {
     );
     println!("{}", "-".repeat(78));
     println!(
-        "Shared Pool Check (--mode shared --max {}): peak concurrency = {}/{} ({}) in {} ms",
+        "Shared Pool Check (--mode shared --max {}): {}/{} completed, peak concurrency = {}/{} ({}) in {} ms",
         r.shared_pool.max_cap,
+        r.shared_pool.completed_workers,
+        r.shared_pool.workers,
         r.shared_pool.peak_observed_concurrency,
         r.shared_pool.max_cap,
         if r.shared_pool.cap_respected {
@@ -622,6 +665,8 @@ mod tests {
 
         let pool = run_shared_pool_phase(4, 2, 10).await.unwrap();
         assert!(pool.cap_respected);
+        assert_eq!(pool.completed_workers, 4);
+        assert_eq!(pool.failed_workers, 0);
         assert!(pool.peak_observed_concurrency <= 2);
     }
 }

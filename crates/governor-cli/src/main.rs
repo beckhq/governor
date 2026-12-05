@@ -9,7 +9,8 @@ use governor_core::{
     format_duration_compact, parse_duration_secs,
 };
 use governor_daemon::{
-    DaemonClient, DaemonServer, ensure_daemon_running, load_config, resolve_runtime_paths,
+    DaemonClient, DaemonServer, ensure_daemon_running, load_config,
+    resolve_runtime_paths_with_state_dir,
 };
 use skill::SkillTarget;
 use std::collections::BTreeMap;
@@ -35,6 +36,10 @@ struct Cli {
     /// Path to the local daemon Unix domain socket.
     #[arg(long, global = true, env = "GOVERNOR_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// Explicit state directory override for engine state and audit logs.
+    #[arg(long, global = true, env = "GOVERNOR_STATE_DIR")]
+    state_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -87,12 +92,15 @@ enum Command {
         ttl: Option<u64>,
         #[arg(long, default_value_t = 0)]
         priority: i32,
-        /// Fail immediately instead of waiting if the resource is busy.
+        /// Fail immediately (exit 75) without queueing if the resource is busy.
         #[arg(long)]
         no_wait: bool,
         /// Maximum time to wait in the queue before timing out (e.g. 60s, 5m).
         #[arg(long, value_parser = parse_duration_arg)]
         wait_timeout: Option<u64>,
+        /// Optional non-secret display label for `governor ls` (defaults to executable name only).
+        #[arg(long)]
+        label: Option<String>,
         /// Optional KEY=VALUE metadata exported to hooks as GOVERNOR_META_<KEY>.
         #[arg(long = "meta", value_parser = parse_meta_kv)]
         meta: Vec<(String, String)>,
@@ -113,6 +121,7 @@ enum Command {
         ttl: Option<u64>,
         #[arg(long, default_value_t = 0)]
         priority: i32,
+        /// Fail immediately (exit 75) without queueing if the resource is busy.
         #[arg(long)]
         no_wait: bool,
         #[arg(long, value_parser = parse_duration_arg)]
@@ -278,7 +287,6 @@ enum SkillCommand {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    // Commands that do not require config/daemon loading first.
     match &cli.command {
         Command::Skill {
             action: SkillCommand::Print,
@@ -302,7 +310,11 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let paths = resolve_runtime_paths(cli.socket.as_deref(), &config);
+    let paths = resolve_runtime_paths_with_state_dir(
+        cli.socket.as_deref(),
+        cli.state_dir.as_deref(),
+        &config,
+    );
 
     match cli.command {
         Command::Daemon { action } => match action {
@@ -322,8 +334,12 @@ async fn main() -> ExitCode {
                         }
                     }
                 } else {
-                    match ensure_daemon_running(&paths.socket_path, loaded_config_path.as_deref())
-                        .await
+                    match ensure_daemon_running(
+                        &paths.socket_path,
+                        Some(&paths.state_dir),
+                        loaded_config_path.as_deref(),
+                    )
+                    .await
                     {
                         Ok(client) => match client.ping().await {
                             Ok(resp) => print_response(cli.json, resp),
@@ -387,11 +403,13 @@ async fn main() -> ExitCode {
             priority,
             no_wait,
             wait_timeout,
+            label,
             meta,
             cmd,
         } => {
             let client = match ensure_daemon_running(
                 &paths.socket_path,
+                Some(&paths.state_dir),
                 loaded_config_path.as_deref(),
             )
             .await
@@ -421,6 +439,7 @@ async fn main() -> ExitCode {
                     priority,
                     no_wait,
                     wait_timeout_secs: wait_timeout,
+                    label,
                     meta: meta.into_iter().collect::<BTreeMap<_, _>>(),
                     cmd,
                     json: cli.json,
@@ -442,6 +461,7 @@ async fn main() -> ExitCode {
         } => {
             let client = match ensure_daemon_running(
                 &paths.socket_path,
+                Some(&paths.state_dir),
                 loaded_config_path.as_deref(),
             )
             .await
@@ -460,6 +480,8 @@ async fn main() -> ExitCode {
                 ttl_secs: ttl,
                 max_shared_readers: max,
                 command,
+                invocation_id: None,
+                try_only: no_wait,
                 meta: meta.into_iter().collect(),
                 wait: !no_wait,
                 wait_timeout_secs: wait_timeout,
@@ -499,6 +521,7 @@ async fn main() -> ExitCode {
         } => {
             let client = match ensure_daemon_running(
                 &paths.socket_path,
+                Some(&paths.state_dir),
                 loaded_config_path.as_deref(),
             )
             .await
@@ -517,6 +540,8 @@ async fn main() -> ExitCode {
                 ttl_secs: ttl,
                 max_shared_readers: max,
                 command,
+                invocation_id: None,
+                try_only: false,
                 meta: meta.into_iter().collect(),
                 wait: false,
                 wait_timeout_secs: None,
@@ -615,7 +640,6 @@ async fn main() -> ExitCode {
                 }
                 Ok(other) => print_response(cli.json, other),
                 Err(err) => {
-                    // Fail closed on verify if daemon is unreachable!
                     print_error(cli.json, "verify_failed", &err.to_string());
                     ExitCode::from(1)
                 }
@@ -624,6 +648,7 @@ async fn main() -> ExitCode {
         Command::Status { resource } => {
             let client = match ensure_daemon_running(
                 &paths.socket_path,
+                Some(&paths.state_dir),
                 loaded_config_path.as_deref(),
             )
             .await
@@ -639,6 +664,7 @@ async fn main() -> ExitCode {
         Command::Queue { action } => {
             let client = match ensure_daemon_running(
                 &paths.socket_path,
+                Some(&paths.state_dir),
                 loaded_config_path.as_deref(),
             )
             .await
@@ -668,6 +694,7 @@ async fn main() -> ExitCode {
         Command::Audit { resource, limit } => {
             let client = match ensure_daemon_running(
                 &paths.socket_path,
+                Some(&paths.state_dir),
                 loaded_config_path.as_deref(),
             )
             .await
@@ -711,11 +738,16 @@ fn print_error(json: bool, code: &str, message: &str) {
 
 fn print_response(json: bool, resp: RpcResponse) -> ExitCode {
     let is_error = matches!(resp, RpcResponse::Error { .. });
+    let is_busy = matches!(resp, RpcResponse::Busy { .. });
     if json {
         let out = serde_json::to_string_pretty(&resp).expect("rpc response serializes");
         if is_error {
             eprintln!("{out}");
             return ExitCode::from(1);
+        }
+        if is_busy {
+            eprintln!("{out}");
+            return ExitCode::from(75);
         }
         println!("{out}");
         return ExitCode::SUCCESS;
@@ -752,6 +784,13 @@ fn print_response(json: bool, resp: RpcResponse) -> ExitCode {
                 "queued `{}` owner={} mode={} position={position}",
                 waiter.resource, waiter.owner, waiter.mode
             );
+        }
+        RpcResponse::Busy {
+            resource,
+            queue_len,
+        } => {
+            eprintln!("busy `{resource}` (queue_len={queue_len})");
+            return ExitCode::from(75);
         }
         RpcResponse::Renewed { lease } => {
             println!(
@@ -941,7 +980,7 @@ mod tests {
     fn parses_tier1_run_command_with_max_and_ttl() {
         let cli = Cli::try_parse_from([
             "governor", "run", "-r", "local-pg", "--mode", "shared", "--max", "2", "--ttl", "15m",
-            "--meta", "pr=991", "--", "cargo", "test",
+            "--label", "db-tests", "--meta", "pr=991", "--", "cargo", "test",
         ])
         .unwrap();
 
@@ -951,6 +990,7 @@ mod tests {
                 mode,
                 max,
                 ttl,
+                label,
                 meta,
                 cmd,
                 ..
@@ -959,6 +999,7 @@ mod tests {
                 assert_eq!(LeaseMode::from(mode), LeaseMode::Shared);
                 assert_eq!(max, Some(2));
                 assert_eq!(ttl, Some(900));
+                assert_eq!(label.as_deref(), Some("db-tests"));
                 assert_eq!(meta, vec![("pr".to_string(), "991".to_string())]);
                 assert_eq!(cmd, vec!["cargo", "test"]);
             }

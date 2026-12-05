@@ -1,3 +1,4 @@
+use governor_core::TrackedPgid;
 use std::time::{Duration, Instant};
 
 /// Outcome of attempting to reap a single POSIX process group (`PGID`).
@@ -5,6 +6,7 @@ use std::time::{Duration, Instant};
 pub struct ReapResult {
     pub pgid: i32,
     pub rejected_unsafe: bool,
+    pub rejected_stale_identity: bool,
     pub already_exited: bool,
     pub sent_sigterm: bool,
     pub sent_sigkill: bool,
@@ -29,6 +31,141 @@ pub fn is_safe_target_pgid(pgid: i32) -> bool {
     }
 }
 
+/// Returns the current host boot timestamp in Unix seconds (used to prevent reaping
+/// persisted PGIDs across machine reboots).
+pub fn current_boot_time_secs() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+        let mut tv = std::mem::MaybeUninit::<libc::timeval>::zeroed();
+        let mut size = std::mem::size_of::<libc::timeval>();
+        // SAFETY: `mib` and `tv` are valid pointers matching `size`.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                tv.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            let tv = unsafe { tv.assume_init() };
+            return (tv.tv_sec >= 0).then_some(tv.tv_sec as u64);
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        for line in stat.lines() {
+            if let Some(rest) = line.strip_prefix("btime ") {
+                return rest.trim().parse::<u64>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Returns the process start timestamp in microseconds since the Unix epoch (macOS) or
+/// microseconds since boot (Linux) to detect PID reuse before signalling a PGID.
+pub fn process_start_time_us(pid: i32) -> Option<u64> {
+    if pid <= 1 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: `proc_pidinfo` writes `proc_bsdinfo` into `info` when `rc == size`.
+        let rc = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if rc != size {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        Some(
+            info.pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 2 (comm) may contain spaces/parens; find the final ')' before parsing remaining fields.
+        let close_paren = stat.rfind(')')?;
+        let after = stat.get(close_paren + 2..)?;
+        let fields: Vec<&str> = after.split_whitespace().collect();
+        // Field 22 in /proc/<pid>/stat is index 19 after field 2.
+        let ticks: u64 = fields.get(19)?.parse().ok()?;
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is a standard read-only POSIX query.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz <= 0 {
+            return None;
+        }
+        Some(ticks.saturating_mul(1_000_000) / (hz as u64))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Captures a `TrackedPgid` anchored to the host's boot time and the process leader's start time.
+pub fn capture_tracked_pgid(pgid: i32) -> TrackedPgid {
+    TrackedPgid {
+        pgid,
+        boot_time_secs: current_boot_time_secs(),
+        start_time_us: process_start_time_us(pgid),
+    }
+}
+
+/// Validates a client-supplied PGID attachment before recording it on a lease.
+pub fn validate_pgid_attachment(
+    pgid: i32,
+    boot_time_secs: Option<u64>,
+    start_time_us: Option<u64>,
+) -> Result<TrackedPgid, String> {
+    if !is_safe_target_pgid(pgid) {
+        return Err(format!("unsafe target PGID `{pgid}`"));
+    }
+    let now_boot = current_boot_time_secs();
+    if let (Some(rec), Some(cur)) = (boot_time_secs, now_boot)
+        && (cur as i64 - rec as i64).abs() > 2
+    {
+        return Err(format!(
+            "stale boot timestamp for PGID `{pgid}` (recorded {rec}, current {cur})"
+        ));
+    }
+    let live_start = process_start_time_us(pgid);
+    if let (Some(rec), Some(live)) = (start_time_us, live_start)
+        && (live as i64 - rec as i64).abs() > 5_000_000
+    {
+        return Err(format!(
+            "process start time mismatch for PGID `{pgid}` (possible PID reuse)"
+        ));
+    }
+    Ok(TrackedPgid {
+        pgid,
+        boot_time_secs: boot_time_secs.or(now_boot),
+        start_time_us: start_time_us.or(live_start),
+    })
+}
+
 /// Returns true if any process in the given POSIX process group is currently alive.
 pub fn is_pgid_alive(pgid: i32) -> bool {
     if !is_safe_target_pgid(pgid) {
@@ -51,6 +188,53 @@ pub fn is_pgid_alive(pgid: i32) -> bool {
     }
 }
 
+/// Checks whether a persisted `TrackedPgid` still matches the host boot & leader start time.
+fn identity_matches(tracked: &TrackedPgid) -> bool {
+    if let (Some(rec_boot), Some(cur_boot)) = (tracked.boot_time_secs, current_boot_time_secs())
+        && (cur_boot as i64 - rec_boot as i64).abs() > 2
+    {
+        return false;
+    }
+    if let (Some(rec_start), Some(live_start)) =
+        (tracked.start_time_us, process_start_time_us(tracked.pgid))
+        && (live_start as i64 - rec_start as i64).abs() > 5_000_000
+    {
+        return false;
+    }
+    true
+}
+
+/// Reaps a boot/start-time anchored PGID (`SIGTERM` -> `grace` -> `SIGKILL`).
+///
+/// Refuses to signal stale post-reboot or PID-reused identities.
+pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapResult {
+    if !is_safe_target_pgid(tracked.pgid) {
+        return ReapResult {
+            pgid: tracked.pgid,
+            rejected_unsafe: true,
+            rejected_stale_identity: false,
+            already_exited: false,
+            sent_sigterm: false,
+            sent_sigkill: false,
+            still_alive: false,
+        };
+    }
+
+    if !identity_matches(tracked) {
+        return ReapResult {
+            pgid: tracked.pgid,
+            rejected_unsafe: false,
+            rejected_stale_identity: true,
+            already_exited: true,
+            sent_sigterm: false,
+            sent_sigkill: false,
+            still_alive: false,
+        };
+    }
+
+    reap_pgid(tracked.pgid, grace).await
+}
+
 /// Reaps a single recorded POSIX process group (`SIGTERM` -> `grace` -> `SIGKILL`).
 ///
 /// Strict safety invariant: ONLY signals the exact numeric `-pgid` (`pgid > 1`, `pgid != self`).
@@ -60,6 +244,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
         return ReapResult {
             pgid,
             rejected_unsafe: true,
+            rejected_stale_identity: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -71,6 +256,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
         return ReapResult {
             pgid,
             rejected_unsafe: false,
+            rejected_stale_identity: false,
             already_exited: true,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -88,6 +274,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
                 return ReapResult {
                     pgid,
                     rejected_unsafe: false,
+                    rejected_stale_identity: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: false,
@@ -101,6 +288,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             return ReapResult {
                 pgid,
                 rejected_unsafe: false,
+                rejected_stale_identity: false,
                 already_exited: false,
                 sent_sigterm: true,
                 sent_sigkill: false,
@@ -116,6 +304,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
                 return ReapResult {
                     pgid,
                     rejected_unsafe: false,
+                    rejected_stale_identity: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: true,
@@ -128,6 +317,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
         ReapResult {
             pgid,
             rejected_unsafe: false,
+            rejected_stale_identity: false,
             already_exited: false,
             sent_sigterm: true,
             sent_sigkill: true,
@@ -141,6 +331,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
         ReapResult {
             pgid,
             rejected_unsafe: true,
+            rejected_stale_identity: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -149,7 +340,16 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
     }
 }
 
-/// Reaps every recorded PGID in `pgids` using the configured grace period.
+/// Reaps every tracked PGID using the configured grace period.
+pub async fn reap_tracked_pgids(pgids: &[TrackedPgid], grace: Duration) -> Vec<ReapResult> {
+    let mut results = Vec::with_capacity(pgids.len());
+    for tracked in pgids {
+        results.push(reap_tracked_pgid(tracked, grace).await);
+    }
+    results
+}
+
+/// Reaps every numeric PGID in `pgids` using the configured grace period.
 pub async fn reap_pgids(pgids: &[i32], grace: Duration) -> Vec<ReapResult> {
     let mut results = Vec::with_capacity(pgids.len());
     for &pgid in pgids {
@@ -181,6 +381,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_stale_post_reboot_tracked_pgid() {
+        let stale = TrackedPgid {
+            pgid: 999_999,
+            boot_time_secs: Some(1_000_000), // definitely not current host boot time
+            start_time_us: Some(12345),
+        };
+        let res = reap_tracked_pgid(&stale, Duration::from_millis(10)).await;
+        assert!(res.rejected_stale_identity);
+        assert!(!res.sent_sigterm);
+    }
+
+    #[tokio::test]
     #[ignore = "OS process-reaping test: run with GOVERNOR_INTEGRATION_TESTS=1 cargo test -- --ignored"]
     async fn reaps_stubborn_child_process_group_with_sigterm_then_sigkill() {
         if std::env::var("GOVERNOR_INTEGRATION_TESTS").ok().as_deref() != Some("1") {
@@ -207,10 +419,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(is_pgid_alive(pgid));
 
-        let result = reap_pgid(pgid, Duration::from_millis(150)).await;
+        let tracked = capture_tracked_pgid(pgid);
+        let result = reap_tracked_pgid(&tracked, Duration::from_millis(150)).await;
         let _ = child.wait().await;
 
         assert!(!result.rejected_unsafe);
+        assert!(!result.rejected_stale_identity);
         assert!(result.sent_sigterm);
         assert!(result.sent_sigkill);
         assert!(!is_pgid_alive(pgid));

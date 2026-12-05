@@ -26,15 +26,15 @@ crates/
 
 Each named resource maintains:
 - **Durable monotonic fence counter (`FenceToken(u64)`):** Incremented on every grant (shared or exclusive) and persisted atomically before the grant is returned to a caller.
-- **Active lease set:** Either empty (`Idle`), one or more `Shared` leases (`HeldShared`), or a single `Exclusive` lease (`HeldExclusive`), plus a `Dirty` quarantine state when a `precondition` or `postcondition` fails or an `Exclusive` lease expires/cancels under `quarantine_on_expire`.
+- **Active lease set:** Either empty (`Idle`), one or more `Shared` leases (`HeldShared`), a single `Exclusive` lease (`HeldExclusive`), `Reaping` (while expired/cancelled PGIDs are being reaped under a persisted `PendingReap` barrier before any promotion), or `Dirty` quarantine when a `precondition` or `postcondition` fails, a reap fails to terminate processes, or an `Exclusive` lease expires/cancels under `quarantine_on_expire`.
 - **Ordered waiter queue:** Priority-then-FIFO queue of pending `Shared` and `Exclusive` requests.
 
 ### RW-Lock & Fairness Invariants
 1. **Shared concurrency & zero-config counting semaphores:** Multiple `Shared` holders may run concurrently up to the strictest active cap across configured `max_shared_readers` and per-call `--max N` whenever no `Exclusive` lease is active **and** no `Exclusive` waiter is waiting at the head of the queue.
 2. **Writer-starvation prevention:** Once an `Exclusive` request enters the queue, new `Shared` arrivals with equal or lower priority queue behind it instead of cutting in front.
 3. **Exclusive isolation:** An `Exclusive` lease is granted only when zero active leases exist and the resource is not `Dirty`.
-4. **Owner idempotency:** Re-acquiring or enqueueing with an already-active or already-queued `(resource, owner)` does not deadlock itself; it returns the existing lease/queue entry (or rejects conflicting mode upgrades explicitly).
-5. **Coordinator reordering & cancellation:** `queue bump`, `queue reorder`, and `queue cancel` adjust waiting order deterministically (and immediately promote any newly unblocked waiters when a blocking `Exclusive` waiter is cancelled) without disturbing active holders or breaking fence monotonicity.
+4. **Owner idempotency & invocation isolation:** Re-acquiring or enqueueing with an already-active or already-queued `(resource, owner)` in Tier 2 does not deadlock itself; it returns the existing unexpired lease/queue entry (or rejects conflicting mode upgrades explicitly). `governor run` attaches a unique per-invocation ID so concurrent `governor run` commands sharing an `--owner` serialize rather than sharing one exclusive lease.
+5. **Coordinator reordering & cancellation:** `queue bump`, `queue reorder`, and `queue cancel` serialize per resource, adjust waiting order deterministically, and immediately promote any newly unblocked waiters without disturbing active holders or breaking fence monotonicity.
 6. **Fail-closed exclusive expiry:** Whenever a resource defines a `postcondition` hook (auto-enabling `quarantine_on_expire`) or explicitly sets `quarantine_on_expire = true`, an expired or cancelled `Exclusive` lease quarantines the resource in `Dirty` rather than silently promoting the next waiter onto an unverified state. `Shared` expiries never dirty the resource.
 
 ---
@@ -72,7 +72,7 @@ Governor never embeds repository, database, or harness logic. Operators attach o
 | `on_grant` | After a new lease is granted (immediately or promoted from the queue) | Runs asynchronously with bounded timeout; audit-logged (`hook_failed`) on failure |
 | `on_expire` | After a lease expires and tracked PGIDs are reaped | Runs asynchronously with bounded timeout; audit-logged (`hook_failed`) on failure |
 
-Every hook runs in its own POSIX process group (reaped on timeout) and receives `GOVERNOR_RESOURCE`, `GOVERNOR_OWNER`, `GOVERNOR_LEASE_ID`, `GOVERNOR_FENCE`, `GOVERNOR_MODE`, `GOVERNOR_EVENT`, and sanitized `GOVERNOR_META_<KEY>` variables.
+Every hook runs in its own POSIX process group (reaped on timeout) with bounded stdout/stderr pipe draining, scrubs inherited `GOVERNOR_META_*` variables before exporting validated metadata, and receives `GOVERNOR_RESOURCE`, `GOVERNOR_OWNER`, `GOVERNOR_LEASE_ID`, `GOVERNOR_FENCE`, `GOVERNOR_MODE`, `GOVERNOR_EVENT`, and sanitized `GOVERNOR_META_<KEY>` variables.
 
 ---
 
@@ -80,15 +80,16 @@ Every hook runs in its own POSIX process group (reaped on timeout) and receives 
 
 When `governor run` spawns a command:
 1. The child is started in a dedicated POSIX process group (`setpgid(0, 0)`).
-2. The child PGID is registered with the active lease via `AttachPgid`.
-3. On lease expiry, explicit `governor cancel`, signal interruption (`SIGINT`/`SIGTERM`), or child exit cleanup, the reaper validates `pgid > 1` and `pgid != self_pgid`, then signals **only** `-pgid` (`SIGTERM`, poll for `reap_grace`, then `SIGKILL` if still alive).
-4. Governor **never** scans process tables by command name (`pkill`) and **never** deletes files or resets build caches directly.
+2. The child PGID is registered with the active lease via `AttachPgid` along with the host boot timestamp and process-group leader start timestamp.
+3. On lease expiry, explicit `governor cancel`, signal interruption (`SIGINT`/`SIGTERM`), or child exit cleanup, the reaper validates `pgid > 1`, `pgid != self_pgid`, matching host boot time, and matching leader start time (refusing stale post-reboot or PID-reused PGIDs), then signals **only** `-pgid` (`SIGTERM`, poll for `reap_grace`, then `SIGKILL` if still alive). If any process remains alive after `SIGKILL`, the resource is quarantined `Dirty` instead of promoting the next waiter.
+4. Persisted `PendingReap` barriers block new grants/promotions across expiry sweeps and daemon restarts until reaping completes.
+5. Governor **never** scans process tables by command name (`pkill`) and **never** deletes files or resets build caches directly.
 
 ---
 
 ## 7. Persistence, Audit & Security Hygiene
 
-- **Directory & file permissions:** State directory created with mode `0700`; state snapshots (`engine.json`), PID files, UDS sockets, and audit logs (`audit.jsonl`) created with mode `0600`.
-- **Atomic writes:** State snapshots write to a unique sibling temporary file, call `sync_all()`, and atomically `rename()` into place before acknowledging grants so crashes never corrupt or regress the fence counter.
+- **Single-daemon lock & permissions:** The daemon holds an exclusive non-blocking `flock` on `state_dir/daemon.lock` for its lifetime. Private state directories are created with mode `0700` (without mutating pre-existing shared directories); state snapshots (`engine.json`), PID files, UDS sockets, and audit logs (`audit.jsonl`) are created with mode `0600` using symlink-safe opens (`O_NOFOLLOW` / `create_new`).
+- **Atomic writes:** State snapshots write to a unique sibling temporary file, call `sync_all()`, atomically `rename()` into place, and fsync the parent directory before acknowledging grants so crashes never corrupt or regress the fence counter.
 - **Redacted secrets:** Credentials and future remote bearer tokens use `governor_core::SecretString` (redacted `Debug`, `Display`, and default `Serialize`; `ZeroizeOnDrop`; `subtle::ConstantTimeEq`).
 - **Append-only JSONL audit log:** Every state transition records timestamp, resource, event kind, owner, lease ID, fence token, and optional detail metadata for offline inspection via `governor audit`.

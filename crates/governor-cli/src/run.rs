@@ -1,9 +1,14 @@
+use chrono::{DateTime, Utc};
 use governor_core::{GovernorConfig, LeaseMode, RpcRequest, RpcResponse};
-use governor_daemon::{DaemonClient, reap_pgid};
+use governor_daemon::{DaemonClient, capture_tracked_pgid, reap_pgid};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
+
+static INVOCATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct RunOptions {
     pub resource: String,
@@ -14,20 +19,46 @@ pub struct RunOptions {
     pub priority: i32,
     pub no_wait: bool,
     pub wait_timeout_secs: Option<u64>,
+    pub label: Option<String>,
     pub meta: BTreeMap<String, String>,
     pub cmd: Vec<String>,
     pub json: bool,
 }
 
-/// Executes a wrapped child command under a Governor lease with automatic heartbeating,
-/// `GOVERNOR_*` environment export, POSIX process-group isolation (`setpgid`), strict PGID-only
-/// signal/cancel reaping, and fail-closed `postcondition` release.
+/// Executes a wrapped child command under a Governor lease with per-invocation serialization,
+/// automatic heartbeating + local deadline enforcement, `GOVERNOR_*` environment export,
+/// POSIX process-group isolation (`setpgid`), checked durable PGID attachment, strict PGID-only
+/// signal/cancel/lease-loss reaping, and fail-closed `Release` confirmation.
 pub async fn execute_run(
     client: &DaemonClient,
     config: &GovernorConfig,
     opts: RunOptions,
 ) -> ExitCode {
-    let command_summary = opts.cmd.join(" ");
+    let (program, args) = match opts.cmd.split_first() {
+        Some(pair) => pair,
+        None => {
+            emit_error(opts.json, "empty_command", "no command provided after `--`");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Record only the executable basename by default so CLI arguments containing secrets
+    // never persist in `engine.json` or `status --json`.
+    let command_summary = opts.label.clone().unwrap_or_else(|| {
+        Path::new(program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(program)
+            .to_string()
+    });
+
+    let invocation_id = format!(
+        "run-{}-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        INVOCATION_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+
     let req = RpcRequest::Acquire {
         resource: opts.resource.clone(),
         owner: opts.owner.clone(),
@@ -36,6 +67,8 @@ pub async fn execute_run(
         ttl_secs: opts.ttl_secs,
         max_shared_readers: opts.max_shared_readers,
         command: Some(command_summary),
+        invocation_id: Some(invocation_id),
+        try_only: opts.no_wait,
         meta: opts.meta.clone(),
         wait: !opts.no_wait,
         wait_timeout_secs: opts.wait_timeout_secs,
@@ -59,6 +92,26 @@ pub async fn execute_run(
 
     let lease = match acquire_resp {
         Ok(RpcResponse::Granted { lease }) => lease,
+        Ok(RpcResponse::Busy {
+            resource,
+            queue_len,
+        }) => {
+            if opts.json {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "busy",
+                        "resource": resource,
+                        "queue_len": queue_len,
+                    })
+                );
+            } else {
+                eprintln!(
+                    "governor: resource `{resource}` is busy (queue_len={queue_len}; --no-wait set)"
+                );
+            }
+            return ExitCode::from(75);
+        }
         Ok(RpcResponse::Queued { position, waiter }) => {
             if opts.json {
                 eprintln!(
@@ -95,22 +148,13 @@ pub async fn execute_run(
         }
     };
 
-    let effective_ttl_secs = (lease.expires_at - lease.granted_at).num_seconds().max(3) as u64;
-    let renew_every = Duration::from_secs((effective_ttl_secs / 3).max(1));
+    // Preserve the exact granted TTL without inflating short 1-2s TTLs.
+    let granted_ttl_secs = (lease.expires_at - lease.granted_at).num_seconds().max(1) as u64;
+    let renew_every = Duration::from_millis((granted_ttl_secs * 1000 / 3).max(250));
+    let grace = Duration::from_secs(config.effective_reap_grace_secs(&lease.resource));
 
-    let (program, args) = match opts.cmd.split_first() {
-        Some(pair) => pair,
-        None => {
-            let _ = client
-                .request(&RpcRequest::Release {
-                    resource: lease.resource.clone(),
-                    lease_id: lease.lease_id.clone(),
-                })
-                .await;
-            emit_error(opts.json, "empty_command", "no command provided after `--`");
-            return ExitCode::from(2);
-        }
-    };
+    // Register signal handlers BEFORE spawning the child so no early signal is missed.
+    let mut sig_listener = SignalListener::install();
 
     let mut child_cmd = Command::new(program);
     child_cmd
@@ -155,72 +199,171 @@ pub async fn execute_run(
 
     let child_pgid = child.id().map(|pid| pid as i32);
     if let Some(pgid) = child_pgid {
-        let _ = client
-            .request(&RpcRequest::AttachPgid {
-                resource: lease.resource.clone(),
-                lease_id: lease.lease_id.clone(),
-                pgid,
-            })
+        let tracked = capture_tracked_pgid(pgid);
+        let attach_res = client
+            .request_with_timeout(
+                &RpcRequest::AttachPgid {
+                    resource: lease.resource.clone(),
+                    lease_id: lease.lease_id.clone(),
+                    pgid: tracked.pgid,
+                    boot_time_secs: tracked.boot_time_secs,
+                    start_time_us: tracked.start_time_us,
+                },
+                Duration::from_secs(5),
+            )
             .await;
+
+        let attach_err = match attach_res {
+            Ok(RpcResponse::PgidAttached { .. }) => None,
+            Ok(RpcResponse::Error { message, .. }) => Some(message),
+            Ok(other) => Some(format!("unexpected attach response: {other:?}")),
+            Err(err) => Some(err.to_string()),
+        };
+
+        if let Some(reason) = attach_err {
+            let _ = reap_pgid(pgid, grace).await;
+            let _ = child.wait().await;
+            emit_error(
+                opts.json,
+                "pgid_attach_failed",
+                &format!("failed to attach PGID to active lease (child terminated): {reason}"),
+            );
+            return ExitCode::from(1);
+        }
     }
 
-    // Background heartbeat renewal task while child runs.
+    // Background heartbeat renewal task: enforces last acknowledged deadline locally and
+    // signals the main runner immediately if the lease is lost, cancelled, or expires.
     let (hb_stop_tx, mut hb_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (hb_lost_tx, mut hb_lost_rx) = tokio::sync::oneshot::channel::<String>();
     let hb_client = client.clone();
     let hb_resource = lease.resource.clone();
     let hb_lease_id = lease.lease_id.clone();
+    let initial_deadline: DateTime<Utc> = lease.expires_at;
     let hb_task = tokio::spawn(async move {
+        let mut ack_deadline = initial_deadline;
         let mut interval = tokio::time::interval(renew_every);
         interval.tick().await; // skip immediate tick
         loop {
+            let secs_left = (ack_deadline - Utc::now()).num_milliseconds().max(0) as u64;
+            let deadline_sleep = tokio::time::sleep(Duration::from_millis(secs_left));
+            tokio::pin!(deadline_sleep);
+
             tokio::select! {
+                _ = &mut hb_stop_rx => break,
+                _ = &mut deadline_sleep => {
+                    let _ = hb_lost_tx.send(format!(
+                        "lease `{hb_lease_id}` reached local expiry deadline without renewal"
+                    ));
+                    break;
+                }
                 _ = interval.tick() => {
-                    let resp = hb_client.request(&RpcRequest::Renew {
+                    let rpc_timeout = Duration::from_secs(5).min(
+                        Duration::from_millis(((ack_deadline - Utc::now()).num_milliseconds().max(500)) as u64)
+                    );
+                    let req = RpcRequest::Renew {
                         resource: hb_resource.clone(),
                         lease_id: hb_lease_id.clone(),
-                        ttl_secs: Some(effective_ttl_secs),
-                    }).await;
-                    if matches!(resp, Ok(RpcResponse::Error { .. })) {
-                        break;
+                        ttl_secs: Some(granted_ttl_secs),
+                    };
+                    tokio::select! {
+                        _ = &mut hb_stop_rx => break,
+                        resp = hb_client.request_with_timeout(&req, rpc_timeout) => {
+                            match resp {
+                                Ok(RpcResponse::Renewed { lease }) => {
+                                    ack_deadline = lease.expires_at;
+                                }
+                                Ok(RpcResponse::Error { message, .. }) => {
+                                    let _ = hb_lost_tx.send(format!(
+                                        "lease `{hb_lease_id}` renewal rejected: {message}"
+                                    ));
+                                    break;
+                                }
+                                Ok(other) => {
+                                    let _ = hb_lost_tx.send(format!(
+                                        "unexpected renewal response: {other:?}"
+                                    ));
+                                    break;
+                                }
+                                Err(err) => {
+                                    if Utc::now() >= ack_deadline {
+                                        let _ = hb_lost_tx.send(format!(
+                                            "daemon unreachable past lease deadline: {err}"
+                                        ));
+                                        break;
+                                    }
+                                    // Retry on next tick before local deadline expires.
+                                }
+                            }
+                        }
                     }
                 }
-                _ = &mut hb_stop_rx => break,
             }
         }
     });
-
-    let grace = Duration::from_secs(config.effective_reap_grace_secs(&lease.resource));
 
     let exit_code = tokio::select! {
         status_res = child.wait() => {
             let _ = hb_stop_tx.send(());
             let _ = hb_task.await;
 
-            // Ensure any stray background grandchildren inside this child's PGID are cleanly reaped
-            // if the lease holder spawned detached sub-processes in the same PGID.
             if let Some(pgid) = child_pgid {
                 let _ = reap_pgid(pgid, grace).await;
             }
 
+            // Require explicit Release confirmation; transport or protocol failure fails closed.
             let release_resp = client.request(&RpcRequest::Release {
                 resource: lease.resource.clone(),
                 lease_id: lease.lease_id.clone(),
             }).await;
 
-            if let Ok(RpcResponse::Error { code, message }) = release_resp {
-                emit_error(opts.json, &code, &message);
-                return ExitCode::from(1);
+            match release_resp {
+                Ok(RpcResponse::Released { .. }) => {}
+                Ok(RpcResponse::Error { code, message }) => {
+                    emit_error(opts.json, &code, &message);
+                    return ExitCode::from(1);
+                }
+                Ok(other) => {
+                    emit_error(
+                        opts.json,
+                        "release_failed",
+                        &format!("unexpected daemon response on release: {other:?}"),
+                    );
+                    return ExitCode::from(1);
+                }
+                Err(err) => {
+                    emit_error(
+                        opts.json,
+                        "release_failed",
+                        &format!("failed to confirm lease release with daemon: {err}"),
+                    );
+                    return ExitCode::from(1);
+                }
             }
 
             match status_res {
-                Ok(status) => status.code().unwrap_or(1) as u8,
+                Ok(status) => exit_code_from_status(status),
                 Err(err) => {
                     emit_error(opts.json, "wait_failed", &err.to_string());
                     1
                 }
             }
         }
-        sig = wait_for_termination_signal() => {
+        lost = &mut hb_lost_rx => {
+            let reason = lost.unwrap_or_else(|_| "heartbeat task terminated unexpectedly".to_string());
+            if let Some(pgid) = child_pgid {
+                let _ = reap_pgid(pgid, grace).await;
+            }
+            let _ = child.wait().await;
+            let _ = hb_task.await;
+            emit_error(
+                opts.json,
+                "lease_lost",
+                &format!("stopped child because active lease was lost: {reason}"),
+            );
+            1
+        }
+        sig = sig_listener.recv() => {
             let _ = hb_stop_tx.send(());
             let _ = hb_task.await;
 
@@ -242,28 +385,72 @@ pub async fn execute_run(
     ExitCode::from(exit_code)
 }
 
-async fn wait_for_termination_signal() -> u8 {
+fn exit_code_from_status(status: std::process::ExitStatus) -> u8 {
+    if let Some(code) = status.code() {
+        return code as u8;
+    }
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        match sigterm.as_mut() {
-            Some(term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => 2,
-                    _ = term.recv() => 15,
-                }
-            }
-            None => {
-                let _ = tokio::signal::ctrl_c().await;
-                2
-            }
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128u8.saturating_add(sig as u8);
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        2
+    1
+}
+
+struct SignalListener {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl SignalListener {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                sigint: signal(SignalKind::interrupt()).ok(),
+                sigterm: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(&mut self) -> u8 {
+        #[cfg(unix)]
+        {
+            match (self.sigint.as_mut(), self.sigterm.as_mut()) {
+                (Some(i), Some(t)) => {
+                    tokio::select! {
+                        _ = i.recv() => 2,
+                        _ = t.recv() => 15,
+                    }
+                }
+                (Some(i), None) => {
+                    let _ = i.recv().await;
+                    2
+                }
+                (None, Some(t)) => {
+                    let _ = t.recv().await;
+                    15
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    2
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            2
+        }
     }
 }
 

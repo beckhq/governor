@@ -1,11 +1,15 @@
 use crate::reaper::reap_pgid;
-use governor_core::{FenceToken, LeaseMode};
+use governor_core::{FenceToken, LeaseMode, sanitize_meta_key, validate_meta_keys};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 const MAX_DETAIL_BYTES: usize = 2048;
+/// Maximum bytes retained per stream (stdout/stderr) while continuously draining pipes
+/// so noisy hooks can never exhaust daemon memory.
+const MAX_STREAM_RETAIN_BYTES: usize = 4096;
 
 /// Hook lifecycle event passed as `GOVERNOR_EVENT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,45 +52,51 @@ pub struct HookOutcome {
     pub detail: String,
 }
 
-/// Sanitizes a user metadata key into a valid `GOVERNOR_META_<KEY>` suffix.
-///
-/// Maps non-ASCII-alphanumeric bytes to `_`, collapses to uppercase, and returns `None` if empty.
-pub fn sanitize_meta_key(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_uppercase());
-        } else {
-            out.push('_');
-        }
-    }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+/// Re-export sanitizer for backwards compatibility.
+pub fn sanitize_hook_meta_key(raw: &str) -> Option<String> {
+    sanitize_meta_key(raw)
 }
 
-/// Executes a configured shell hook inside its own POSIX process group with a strict timeout.
+/// Executes a configured shell hook inside its own POSIX process group with a strict timeout
+/// and bounded stdout/stderr streaming capture.
 pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> HookOutcome {
+    let validated_meta = match validate_meta_keys(&ctx.meta) {
+        Ok(pairs) => pairs,
+        Err(err) => {
+            return HookOutcome {
+                success: false,
+                exit_code: None,
+                timed_out: false,
+                detail: err.to_string(),
+            };
+        }
+    };
+
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GOVERNOR_RESOURCE", &ctx.resource)
+        .stderr(Stdio::piped());
+
+    // Clear any inherited `GOVERNOR_META_*` variables so stale parent env cannot leak into hooks.
+    for (k, _) in std::env::vars_os() {
+        if let Some(s) = k.to_str()
+            && s.starts_with("GOVERNOR_META_")
+        {
+            cmd.env_remove(s);
+        }
+    }
+
+    cmd.env("GOVERNOR_RESOURCE", &ctx.resource)
         .env("GOVERNOR_OWNER", &ctx.owner)
         .env("GOVERNOR_LEASE_ID", &ctx.lease_id)
         .env("GOVERNOR_FENCE", ctx.fence.to_string())
         .env("GOVERNOR_MODE", ctx.mode.to_string())
         .env("GOVERNOR_EVENT", ctx.event.as_str());
 
-    for (k, v) in &ctx.meta {
-        if let Some(clean_key) = sanitize_meta_key(k) {
-            cmd.env(format!("GOVERNOR_META_{clean_key}"), v);
-        }
+    for (clean_key, v) in validated_meta {
+        cmd.env(format!("GOVERNOR_META_{clean_key}"), v);
     }
 
     #[cfg(unix)]
@@ -103,7 +113,7 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
         }
     }
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
             return HookOutcome {
@@ -116,28 +126,52 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
     };
 
     let child_pgid = child.id().map(|pid| pid as i32);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let code = output.status.code();
-            let detail = summarize_output(&output.stdout, &output.stderr, code);
+    let stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(pipe) => drain_bounded(pipe, MAX_STREAM_RETAIN_BYTES).await,
+            None => Vec::new(),
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(pipe) => drain_bounded(pipe, MAX_STREAM_RETAIN_BYTES).await,
+            None => Vec::new(),
+        }
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+            let code = status.code();
+            let detail = summarize_output(&stdout, &stderr, code);
             HookOutcome {
-                success: output.status.success(),
+                success: status.success(),
                 exit_code: code,
                 timed_out: false,
                 detail,
             }
         }
-        Ok(Err(err)) => HookOutcome {
-            success: false,
-            exit_code: None,
-            timed_out: false,
-            detail: format!("hook wait error: {err}"),
-        },
+        Ok(Err(err)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            HookOutcome {
+                success: false,
+                exit_code: None,
+                timed_out: false,
+                detail: format!("hook wait error: {err}"),
+            }
+        }
         Err(_) => {
             if let Some(pgid) = child_pgid {
                 let _ = reap_pgid(pgid, Duration::from_secs(2)).await;
             }
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
             HookOutcome {
                 success: false,
                 exit_code: None,
@@ -146,6 +180,24 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
             }
         }
     }
+}
+
+/// Continuously drains an async reader while keeping at most `cap` bytes in memory.
+async fn drain_bounded<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    kept
 }
 
 fn summarize_output(stdout: &[u8], stderr: &[u8], code: Option<i32>) -> String {
@@ -206,6 +258,26 @@ mod tests {
             out.detail,
             "build-checkout|lane:pr-42|build-checkout-f7|7|exclusive|postcondition|t-99"
         );
+    }
+
+    #[tokio::test]
+    async fn hook_rejects_colliding_meta_keys() {
+        let ctx = HookContext {
+            resource: "db".to_string(),
+            owner: "lane:1".to_string(),
+            lease_id: "db-f1".to_string(),
+            fence: FenceToken(1),
+            mode: LeaseMode::Exclusive,
+            event: HookEvent::OnGrant,
+            meta: BTreeMap::from([
+                ("a-b".to_string(), "1".to_string()),
+                ("a_b".to_string(), "2".to_string()),
+            ]),
+        };
+
+        let out = run_hook("true", &ctx, Duration::from_secs(5)).await;
+        assert!(!out.success);
+        assert!(out.detail.contains("GOVERNOR_META_A_B"));
     }
 
     #[tokio::test]

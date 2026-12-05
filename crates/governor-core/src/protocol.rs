@@ -21,6 +21,10 @@ pub enum RpcRequest {
         #[serde(default)]
         command: Option<String>,
         #[serde(default)]
+        invocation_id: Option<String>,
+        #[serde(default)]
+        try_only: bool,
+        #[serde(default)]
         meta: BTreeMap<String, String>,
         #[serde(default)]
         wait: bool,
@@ -50,6 +54,10 @@ pub enum RpcRequest {
         resource: String,
         lease_id: String,
         pgid: i32,
+        #[serde(default)]
+        boot_time_secs: Option<u64>,
+        #[serde(default)]
+        start_time_us: Option<u64>,
     },
     Verify {
         resource: String,
@@ -102,10 +110,15 @@ pub enum RpcResponse {
     },
     ShuttingDown,
     /// Sent immediately when a request is queued (streaming notification for blocking `wait: true`,
-    /// or terminal response for non-blocking `wait: false`).
+    /// or terminal response for non-blocking `enqueue`).
     Queued {
         position: usize,
         waiter: Waiter,
+    },
+    /// Returned when `try_only: true` (`--no-wait`) and the resource is currently busy.
+    Busy {
+        resource: String,
+        queue_len: usize,
     },
     Granted {
         lease: Lease,
@@ -170,7 +183,9 @@ mod tests {
             priority: 5,
             ttl_secs: Some(300),
             max_shared_readers: Some(2),
-            command: Some("cargo test".to_string()),
+            command: Some("cargo".to_string()),
+            invocation_id: Some("inv-1".to_string()),
+            try_only: false,
             meta: BTreeMap::from([("pr".to_string(), "42".to_string())]),
             wait: true,
             wait_timeout_secs: Some(60),
@@ -179,10 +194,9 @@ mod tests {
         let parsed: RpcRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, req);
 
-        let resp = RpcResponse::Verified {
+        let resp = RpcResponse::Busy {
             resource: "local-pg".to_string(),
-            fence: FenceToken(7),
-            valid: true,
+            queue_len: 2,
         };
         let rjson = serde_json::to_string(&resp).unwrap();
         let rparsed: RpcResponse = serde_json::from_str(&rjson).unwrap();

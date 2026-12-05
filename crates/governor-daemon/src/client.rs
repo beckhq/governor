@@ -6,6 +6,11 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+/// Default bounded RPC deadline for ordinary non-hook requests.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Extended RPC deadline for requests that may invoke a bounded shell hook (`Release`, `ClearDirty`, `Acquire`).
+pub const HOOK_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Newline-delimited JSON RPC client over a local Unix domain socket.
 #[derive(Debug, Clone)]
 pub struct DaemonClient {
@@ -23,8 +28,36 @@ impl DaemonClient {
         &self.socket_path
     }
 
-    /// Sends a single request and returns the single response.
+    /// Sends a single request with a bounded deadline appropriate to the RPC kind.
     pub async fn request(&self, req: &RpcRequest) -> Result<RpcResponse, DaemonError> {
+        let timeout = match req {
+            RpcRequest::Release { .. }
+            | RpcRequest::ClearDirty { .. }
+            | RpcRequest::Acquire { .. }
+            | RpcRequest::CancelLease { .. } => HOOK_RPC_TIMEOUT,
+            _ => DEFAULT_RPC_TIMEOUT,
+        };
+        self.request_with_timeout(req, timeout).await
+    }
+
+    /// Sends a single request with an explicit timeout so an unresponsive daemon never hangs callers.
+    pub async fn request_with_timeout(
+        &self,
+        req: &RpcRequest,
+        timeout: Duration,
+    ) -> Result<RpcResponse, DaemonError> {
+        tokio::time::timeout(timeout, self.request_inner(req))
+            .await
+            .map_err(|_| {
+                DaemonError::Timeout(format!(
+                    "daemon RPC timed out after {}s on `{}`",
+                    timeout.as_secs(),
+                    self.socket_path.display()
+                ))
+            })?
+    }
+
+    async fn request_inner(&self, req: &RpcRequest) -> Result<RpcResponse, DaemonError> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .map_err(|e| DaemonError::NotRunning(self.socket_path.clone(), e.to_string()))?;
@@ -56,9 +89,16 @@ impl DaemonClient {
     where
         F: FnMut(usize),
     {
-        let mut stream = UnixStream::connect(&self.socket_path)
-            .await
-            .map_err(|e| DaemonError::NotRunning(self.socket_path.clone(), e.to_string()))?;
+        let mut stream =
+            tokio::time::timeout(DEFAULT_RPC_TIMEOUT, UnixStream::connect(&self.socket_path))
+                .await
+                .map_err(|_| {
+                    DaemonError::Timeout(format!(
+                        "timed out connecting to `{}`",
+                        self.socket_path.display()
+                    ))
+                })?
+                .map_err(|e| DaemonError::NotRunning(self.socket_path.clone(), e.to_string()))?;
 
         let mut payload = serde_json::to_string(req)?;
         payload.push('\n');
@@ -85,16 +125,18 @@ impl DaemonClient {
         }
     }
 
-    /// Pings the daemon to check liveness.
+    /// Pings the daemon with a tight 3-second liveness deadline.
     pub async fn ping(&self) -> Result<RpcResponse, DaemonError> {
-        self.request(&RpcRequest::Ping).await
+        self.request_with_timeout(&RpcRequest::Ping, Duration::from_secs(3))
+            .await
     }
 }
 
 /// Ensures a local Governor daemon is listening on `socket_path`, lazily spawning one
-/// in the background via `governor daemon start --foreground` when not yet running.
+/// in the background via `governor daemon start --foreground` with the exact resolved `state_dir`.
 pub async fn ensure_daemon_running(
     socket_path: &Path,
+    state_dir: Option<&Path>,
     config_path: Option<&Path>,
 ) -> Result<DaemonClient, DaemonError> {
     let client = DaemonClient::new(socket_path);
@@ -102,7 +144,7 @@ pub async fn ensure_daemon_running(
         return Ok(client);
     }
 
-    spawn_detached_daemon(socket_path, config_path)?;
+    spawn_detached_daemon(socket_path, state_dir, config_path)?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut backoff_ms = 20u64;
@@ -117,9 +159,11 @@ pub async fn ensure_daemon_running(
     Err(DaemonError::StartupTimeout(socket_path.to_path_buf()))
 }
 
-/// Spawns the current `governor` binary as a detached background daemon process.
+/// Spawns the current `governor` binary as a detached background daemon process,
+/// passing the resolved `state_dir` explicitly so foreground and detached modes never diverge.
 pub fn spawn_detached_daemon(
     socket_path: &Path,
+    state_dir: Option<&Path>,
     config_path: Option<&Path>,
 ) -> Result<u32, DaemonError> {
     let exe = std::env::current_exe()
@@ -127,6 +171,9 @@ pub fn spawn_detached_daemon(
 
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--socket").arg(socket_path);
+    if let Some(dir) = state_dir {
+        cmd.arg("--state-dir").arg(dir);
+    }
     if let Some(cfg) = config_path {
         cmd.arg("--config").arg(cfg);
     }
