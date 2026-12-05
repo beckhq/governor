@@ -6,6 +6,7 @@ pub mod paths;
 pub mod reaper;
 pub mod server;
 pub mod storage;
+pub mod web;
 
 pub use auth::{
     CallerContext, ResolvedAuthToken, authenticate_bearer, authorize_request, generate_token,
@@ -1520,6 +1521,20 @@ mod tests {
         let audit_json = serde_json::to_string(&audit).unwrap();
         assert!(audit_json.contains("\"actor_token_id\":\"worker-a\""));
         assert!(audit_json.contains("\"actor_token_id\":\"ops-1\""));
+
+        // Verify embedded Obsidian Studio web console is served at / with strict CSP.
+        let ui_resp = reqwest::get(format!("{base_url}/")).await.unwrap();
+        assert_eq!(ui_resp.status(), 200);
+        let csp = ui_resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("default-src 'self'"));
+        let html = ui_resp.text().await.unwrap();
+        assert!(html.contains("GOVERNOR"));
+        assert!(html.contains("/app.js"));
 
         daemon.shutdown().await.unwrap();
     }

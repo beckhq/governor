@@ -255,3 +255,155 @@ fn cli_run_no_wait_does_not_enqueue_and_hides_cli_args_from_status() {
     assert!(!stdout.contains("SUPER_SECRET_TOKEN_12345"));
     assert!(stdout.contains("\"command\": \"sh\""));
 }
+
+#[test]
+fn cli_v02_pools_env_export_next_counters_token_generate_remote_http_and_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("state").join("v02.sock");
+    let state_dir = dir.path().join("state");
+    let cfg_path = dir.path().join("governor.toml");
+    let tok_file = dir.path().join("op.tok");
+    let _guard = DaemonGuard {
+        bin: env!("CARGO_BIN_EXE_governor").to_string(),
+        socket: socket.clone(),
+    };
+
+    // 1. Generate a cryptographically random bearer token via CLI.
+    let gen_out = Command::new(env!("CARGO_BIN_EXE_governor"))
+        .args(["token", "generate"])
+        .output()
+        .unwrap();
+    assert!(gen_out.status.success());
+    let token = String::from_utf8_lossy(&gen_out.stdout).trim().to_string();
+    assert!(token.starts_with("gov_"));
+    assert!(token.len() >= 40);
+    std::fs::write(&tok_file, format!("{token}\n")).unwrap();
+
+    // 2. Write v0.2 config with named pool, member metadata, loopback HTTP listener, and bearer token.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+            [daemon.http]
+            listen = "127.0.0.1:0"
+
+            [[auth.tokens]]
+            id = "cli-ops"
+            role = "operator"
+            token_file = "{}"
+
+            [resources.sim-1]
+            meta = {{ udid = "SIM-1" }}
+
+            [resources.sim-2]
+            meta = {{ udid = "SIM-2" }}
+
+            [pools.ios-sims]
+            members = ["sim-1", "sim-2"]
+            strategy = "order"
+            "#,
+            tok_file.display()
+        ),
+    )
+    .unwrap();
+
+    // 3. Start daemon with --config, run a command via the pool, and check exported GOVERNOR_POOL + GOVERNOR_RESOURCE_META_*.
+    let run_out = Command::new(env!("CARGO_BIN_EXE_governor"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args([
+            "run",
+            "-r",
+            "ios-sims",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s|%s|%s' "$GOVERNOR_POOL" "$GOVERNOR_RESOURCE" "$GOVERNOR_RESOURCE_META_UDID""#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "pool run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout),
+        "ios-sims|sim-1|SIM-1"
+    );
+
+    // 4. Allocate monotonic counters with zero-padding.
+    let next_out = governor(&socket)
+        .args(["next", "-r", "build-num", "--count", "2", "--width", "4"])
+        .output()
+        .unwrap();
+    assert!(next_out.status.success());
+    let lines: Vec<String> = String::from_utf8_lossy(&next_out.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(lines, vec!["0001", "0002"]);
+
+    // 5. Discover live HTTP console URL via `governor ui`.
+    let ui_out = governor(&socket).args(["ui"]).output().unwrap();
+    assert!(ui_out.status.success());
+    let http_url = String::from_utf8_lossy(&ui_out.stdout).trim().to_string();
+    assert!(http_url.starts_with("http://127.0.0.1:"));
+
+    // 6. Use remote --url + --token-file to query status, and verify fail-closed verify on bad token.
+    let remote_status = Command::new(env!("CARGO_BIN_EXE_governor"))
+        .args([
+            "--url",
+            &http_url,
+            "--token-file",
+            &tok_file.to_string_lossy(),
+            "--json",
+            "status",
+            "-r",
+            "ios-sims",
+        ])
+        .output()
+        .unwrap();
+    assert!(remote_status.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&remote_status.stdout).unwrap();
+    assert_eq!(status_json["pools"][0]["pool"], "ios-sims");
+    assert_eq!(status_json["resources"].as_array().unwrap().len(), 2);
+
+    let bad_verify = Command::new(env!("CARGO_BIN_EXE_governor"))
+        .args([
+            "--url",
+            &http_url,
+            "--token",
+            "gov_invalid_token",
+            "verify",
+            "-r",
+            "sim-1",
+            "--fence",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_verify.status.success());
+
+    // 7. Live config reload over remote HTTP!
+    let reload_out = Command::new(env!("CARGO_BIN_EXE_governor"))
+        .args([
+            "--url",
+            &http_url,
+            "--token-file",
+            &tok_file.to_string_lossy(),
+            "--json",
+            "daemon",
+            "reload",
+        ])
+        .output()
+        .unwrap();
+    assert!(reload_out.status.success());
+    let reload_json: serde_json::Value = serde_json::from_slice(&reload_out.stdout).unwrap();
+    assert_eq!(reload_json["type"], "config_reloaded");
+    assert_eq!(reload_json["pools_count"], 1);
+}

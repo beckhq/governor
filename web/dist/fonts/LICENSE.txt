@@ -1,0 +1,19 @@
+Bundled Web Fonts (Zero-CDN Self-Hosted Assets)
+================================================
+
+1. Figtree (figtree-400.woff2, figtree-500.woff2, figtree-600.woff2, figtree-700.woff2)
+   Author: Erik Kennedy
+   Source: https://github.com/erikdkennedy/figtree (via @fontsource/figtree 5.2.5)
+   License: SIL Open Font License 1.1 (OFL-1.1)
+
+2. Commit Mono (commit-mono-400.woff2, commit-mono-700.woff2)
+   Author: Eigil Nikolajsen
+   Source: https://commitmono.com / https://github.com/eigilnikolajsen/commit-mono (via @fontsource/commit-mono 5.2.5)
+   License: SIL Open Font License 1.1 (OFL-1.1)
+
+3. Big Shoulders Display (big-shoulders-800.woff2)
+   Author: Patric King / Studio Triple
+   Source: https://github.com/xotypeco/big_shoulders (via @fontsource/big-shoulders-display 5.2.5)
+   License: SIL Open Font License 1.1 (OFL-1.1)
+
+Full SIL Open Font License 1.1 text: https://openfontlicense.org/open-font-license-official-text/

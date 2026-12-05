@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Governor · Lease Arbitrator Console</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/governor-mark-dark.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg id="governor-mark" class="brand-mark" viewBox="0 0 64 64" fill="none" role="img" aria-label="Governor Watt flyball mark">
+        <rect class="mark-ink" x="29.1" y="6.5" width="5.8" height="46" rx="2"/>
+        <rect class="mark-ink" x="18" y="52" width="28" height="5.6"/>
+        <line id="arm-ul" class="mark-stroke" x1="30.89" y1="14.50" x2="19.89" y2="24.41" stroke-width="5.2" stroke-linecap="butt"/>
+        <line id="arm-ur" class="mark-stroke" x1="33.11" y1="14.50" x2="44.11" y2="24.41" stroke-width="5.2" stroke-linecap="butt"/>
+        <line id="arm-ll" class="mark-stroke" x1="19.89" y1="34.04" x2="30.37" y2="43.48" stroke-width="5.2" stroke-linecap="butt"/>
+        <line id="arm-lr" class="mark-stroke" x1="44.11" y1="34.04" x2="33.63" y2="43.48" stroke-width="5.2" stroke-linecap="butt"/>
+        <rect id="mark-collar" class="mark-ink" x="25.5" y="42.35" width="13" height="5.2"/>
+        <circle id="ball-l" class="mark-accent" cx="14.54" cy="29.22" r="7.2"/>
+        <circle id="ball-r" class="mark-accent" cx="49.46" cy="29.22" r="7.2"/>
+      </svg>
+      <div class="brand-copy">
+        <span class="brand-title">GOVERNOR</span>
+        <span class="brand-sub" id="governor-state-label">IDLE · 28°</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <span id="stream-pill" class="pill pill-muted">Connecting</span>
+      <button id="btn-refresh" class="btn btn-ghost" type="button">Refresh</button>
+      <button id="btn-operator" class="btn btn-ghost" type="button">Unlock Operator</button>
+      <button id="btn-theme" class="btn btn-ghost" type="button" aria-label="Toggle color theme">Light</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section id="banner" class="banner hidden" role="alert"></section>
+
+    <section class="kpis" aria-label="Summary metrics">
+      <article class="kpi-card">
+        <span class="kpi-label">Active Leases</span>
+        <span class="kpi-value mono" id="kpi-leases">0</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Queued Waiters</span>
+        <span class="kpi-value mono" id="kpi-waiters">0</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Pools / Slots</span>
+        <span class="kpi-value mono" id="kpi-pools">0 / 0</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">Dirty / Stalled</span>
+        <span class="kpi-value mono" id="kpi-alerts">0</span>
+      </article>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Pools &amp; Member Slots</h2>
+        <div class="panel-controls">
+          <input id="filter-input" class="input" type="search" placeholder="Filter resources, pools, owners...">
+        </div>
+      </div>
+      <div id="pools-container" class="stack"></div>
+      <div id="standalone-container" class="slot-grid"></div>
+      <p id="slots-empty" class="empty hidden">No resources or pools registered yet. Acquire a lease or configure <code>governor.toml</code>.</p>
+    </section>
+
+    <div class="two-col">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Waiter Queues</h2>
+          <span class="mono muted" id="queue-count-label">0 waiting</span>
+        </div>
+        <div id="queues-container"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Live Audit Stream</h2>
+          <span class="mono muted" id="audit-count-label">0 events</span>
+        </div>
+        <div id="audit-container" class="audit-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title">Operator Session Unlock</h3>
+        <button id="btn-modal-close" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <p class="modal-desc">
+        Enter a bearer token to authenticate API requests and enable operator actions
+        (<code>Clear Dirty</code>, <code>Bump</code>, <code>Cancel</code>). Tokens stay strictly in
+        <code>sessionStorage</code> for this browser tab and are never sent in URLs.
+      </p>
+      <form id="token-form" class="modal-form">
+        <label class="field-label" for="token-input">Bearer Token</label>
+        <input id="token-input" class="input mono" type="password" autocomplete="off" placeholder="gov_...">
+        <div class="modal-buttons">
+          <button id="btn-lock-session" class="btn btn-ghost hidden" type="button">Lock &amp; Clear Token</button>
+          <button id="btn-unlock-loopback" class="btn btn-ghost" type="button">Enable Local Operator Controls</button>
+          <button class="btn btn-primary" type="submit">Unlock Session</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

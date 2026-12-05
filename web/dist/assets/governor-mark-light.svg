@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Governor mark">
+  <!-- Governor V2 · Solid Weighted Watt Flyball (48deg Static Default · Light Surface Master) -->
+  <rect x="29.1" y="6.5" width="5.8" height="46" rx="2" fill="#14181f"/>
+  <rect x="18" y="52" width="28" height="5.6" fill="#14181f"/>
+  <line x1="30.89" y1="14.50" x2="19.89" y2="24.41" stroke="#14181f" stroke-width="5.2" stroke-linecap="butt"/>
+  <line x1="33.11" y1="14.50" x2="44.11" y2="24.41" stroke="#14181f" stroke-width="5.2" stroke-linecap="butt"/>
+  <line x1="19.89" y1="34.04" x2="30.37" y2="43.48" stroke="#14181f" stroke-width="5.2" stroke-linecap="butt"/>
+  <line x1="44.11" y1="34.04" x2="33.63" y2="43.48" stroke="#14181f" stroke-width="5.2" stroke-linecap="butt"/>
+  <rect x="25.5" y="42.35" width="13" height="5.2" fill="#14181f"/>
+  <circle cx="14.54" cy="29.22" r="7.2" fill="#244b37"/>
+  <circle cx="49.46" cy="29.22" r="7.2" fill="#244b37"/>
+</svg>

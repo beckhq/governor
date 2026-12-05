@@ -1,4 +1,5 @@
 mod bench;
+mod mcp;
 mod run;
 mod skill;
 
@@ -240,6 +241,14 @@ enum Command {
     Daemon {
         #[command(subcommand)]
         action: DaemonCommand,
+    },
+    /// Run a thin stdio JSON-RPC 2.0 MCP server delegating to the local or remote Governor daemon.
+    Mcp,
+    /// Print (or open) the embedded Obsidian Studio web console URL.
+    Ui {
+        /// Open the console URL in the default browser.
+        #[arg(long)]
+        open: bool,
     },
     /// Run the built-in multi-worker shared-resource contention benchmark.
     Bench {
@@ -978,9 +987,91 @@ async fn main() -> ExitCode {
             };
             send_and_print(&client, &RpcRequest::Audit { resource, limit }, cli.json).await
         }
+        Command::Mcp => {
+            let client = match build_client(
+                remote_url.as_deref(),
+                remote_token.as_deref(),
+                remote_token_file.as_deref(),
+                &paths,
+                loaded_config_path.as_deref(),
+                true,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("governor mcp: failed to connect to daemon: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+            mcp::run_mcp_stdio(client).await
+        }
+        Command::Ui { open } => {
+            let resolved_url = if let Some(url) = remote_url.as_deref() {
+                Some(url.trim_end_matches('/').to_string())
+            } else {
+                let client = DaemonClient::new(&paths.socket_path);
+                match client.ping().await {
+                    Ok(RpcResponse::Pong {
+                        http_listen: Some(listen),
+                        ..
+                    }) => Some(format_console_url(
+                        &listen,
+                        config.daemon.http.tls_cert.is_some(),
+                    )),
+                    _ => config.daemon.http.listen.as_deref().map(|listen| {
+                        format_console_url(listen, config.daemon.http.tls_cert.is_some())
+                    }),
+                }
+            };
+
+            let Some(url) = resolved_url else {
+                print_error(
+                    cli.json,
+                    "http_disabled",
+                    "HTTP console is not enabled; set `[daemon.http] listen = \"127.0.0.1:7420\"` in governor.toml or pass --url",
+                );
+                return ExitCode::from(1);
+            };
+
+            if open {
+                open_in_browser(&url);
+            }
+
+            if cli.json {
+                println!("{}", serde_json::json!({ "url": url, "opened": open }));
+            } else {
+                println!("{url}");
+            }
+            ExitCode::SUCCESS
+        }
         Command::Skill { .. } | Command::Bench { .. } | Command::Token { .. } => {
             unreachable!("handled above")
         }
+    }
+}
+
+fn format_console_url(listen: &str, tls: bool) -> String {
+    if listen.starts_with("http://") || listen.starts_with("https://") {
+        listen.trim_end_matches('/').to_string()
+    } else {
+        let scheme = if tls { "https" } else { "http" };
+        format!("{scheme}://{listen}")
+    }
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = url;
     }
 }
 
@@ -1438,5 +1529,59 @@ mod tests {
     #[test]
     fn bundled_skill_contains_frontmatter() {
         assert!(skill::BUNDLED_SKILL.starts_with("---\nname: governor\n"));
+    }
+
+    #[test]
+    fn parses_v02_commands_pools_next_token_reload_mcp_ui_and_remote_flags() {
+        let next = Cli::try_parse_from([
+            "governor", "next", "-r", "ports", "--count", "3", "--width", "4",
+        ])
+        .unwrap();
+        assert!(matches!(
+            next.command,
+            Command::Next {
+                count: 3,
+                width: Some(4),
+                ..
+            }
+        ));
+
+        let reload = Cli::try_parse_from([
+            "governor",
+            "--url",
+            "http://127.0.0.1:7420",
+            "--token-file",
+            "/tmp/op.tok",
+            "daemon",
+            "reload",
+        ])
+        .unwrap();
+        assert_eq!(reload.url.as_deref(), Some("http://127.0.0.1:7420"));
+        assert!(matches!(
+            reload.command,
+            Command::Daemon {
+                action: DaemonCommand::Reload
+            }
+        ));
+
+        let tok = Cli::try_parse_from(["governor", "token", "generate"]).unwrap();
+        assert!(matches!(
+            tok.command,
+            Command::Token {
+                action: TokenCommand::Generate
+            }
+        ));
+
+        let mcp = Cli::try_parse_from(["governor", "mcp"]).unwrap();
+        assert!(matches!(mcp.command, Command::Mcp));
+
+        let ui = Cli::try_parse_from(["governor", "ui"]).unwrap();
+        assert!(matches!(ui.command, Command::Ui { open: false }));
+
+        let pool_acq = Cli::try_parse_from([
+            "governor", "acquire", "--pool", "ios-sims", "--owner", "lane:1",
+        ])
+        .unwrap();
+        assert!(matches!(pool_acq.command, Command::Acquire { .. }));
     }
 }

@@ -163,7 +163,7 @@ fn build_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, 
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
-/// Builds the Axum router serving the Governor v1 HTTP/SSE API.
+/// Builds the Axum router serving the Governor v1 HTTP/SSE API and embedded Obsidian Studio web console.
 pub(crate) fn build_router(shared: Arc<DaemonShared>) -> Router {
     Router::new()
         .route("/v1/health", get(handle_health))
@@ -172,6 +172,8 @@ pub(crate) fn build_router(shared: Arc<DaemonShared>) -> Router {
         .route("/v1/status", get(handle_status))
         .route("/v1/audit", get(handle_audit))
         .route("/v1/events", get(handle_events))
+        .route("/", get(crate::web::serve_index))
+        .route("/{*path}", get(crate::web::serve_path))
         .with_state(shared)
 }
 
