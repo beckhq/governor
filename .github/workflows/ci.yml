@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: ${{ matrix.os }} (fmt, clippy, test, hygiene)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run offline unit & integration test suite
+        run: cargo test --workspace
+
+      - name: Check repository hygiene (no local home paths in tracked files)
+        run: |
+          if grep -rnE '(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)' crates/ skills/ Cargo.toml README.md ARCHITECTURE.md AGENTS.md \
+            | grep -vE '(/Users/(test|alice|bob|example|user)|/home/(test|alice|bob|example|user))'; then
+            echo "ERROR: Local user home path detected in tracked files."
+            exit 1
+          fi

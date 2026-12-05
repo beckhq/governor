@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/governor-core",
+    "crates/governor-engine",
+    "crates/governor-daemon",
+    "crates/governor-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/beckhq/governor"
+
+[workspace.dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2.6"
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+
+governor-core = { path = "crates/governor-core" }
+governor-engine = { path = "crates/governor-engine" }

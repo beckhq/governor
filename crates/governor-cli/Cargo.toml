@@ -1,0 +1,15 @@
+[package]
+name = "governor-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "governor"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+governor-core.workspace = true
+serde_json.workspace = true
