@@ -317,7 +317,7 @@ impl DaemonClient {
                             .await
                             .map_err(|_| {
                                 DaemonError::Timeout(format!(
-                                    "timed out waiting for initial SSE frame from `{url}`"
+                                    "timed out waiting for initial SSE event from `{url}`"
                                 ))
                             })?
                     } else if let Some(deadline) = queue_deadline {
@@ -342,11 +342,11 @@ impl DaemonClient {
                     })?;
                     buf.push_str(&String::from_utf8_lossy(&chunk));
 
-                    while let Some((frame, rest)) = split_sse_frame(&buf) {
-                        let frame_owned = frame.to_string();
+                    while let Some((event_block, rest)) = split_sse_event(&buf) {
+                        let block_owned = event_block.to_string();
                         buf = rest.to_string();
 
-                        if let Some(data_payload) = parse_sse_data(&frame_owned) {
+                        if let Some(data_payload) = parse_sse_data(&block_owned) {
                             let parsed: RpcResponse = serde_json::from_str(&data_payload)?;
                             match parsed {
                                 RpcResponse::Queued { position, .. } => {
@@ -369,7 +369,7 @@ impl DaemonClient {
     }
 }
 
-fn split_sse_frame(buf: &str) -> Option<(&str, &str)> {
+fn split_sse_event(buf: &str) -> Option<(&str, &str)> {
     if let Some(idx) = buf.find("\n\n") {
         return Some((&buf[..idx], &buf[idx + 2..]));
     }
@@ -379,9 +379,9 @@ fn split_sse_frame(buf: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn parse_sse_data(frame: &str) -> Option<String> {
+fn parse_sse_data(block: &str) -> Option<String> {
     let mut data_lines = Vec::new();
-    for line in frame.lines() {
+    for line in block.lines() {
         let trimmed = line.trim_end_matches('\r');
         if trimmed.is_empty() || trimmed.starts_with(':') {
             continue;

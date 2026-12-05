@@ -547,9 +547,9 @@
         buf += decoder.decode(value, { stream: true });
         let sep;
         while ((sep = buf.indexOf("\n\n")) !== -1) {
-          const frame = buf.slice(0, sep);
+          const block = buf.slice(0, sep);
           buf = buf.slice(sep + 2);
-          handleSseFrame(frame);
+          handleSseEvent(block);
         }
       }
     } catch (err) {
@@ -565,10 +565,10 @@
     }
   }
 
-  function handleSseFrame(frame) {
+  function handleSseEvent(block) {
     let eventName = "message";
     const dataLines = [];
-    for (const rawLine of frame.split("\n")) {
+    for (const rawLine of block.split("\n")) {
       const line = rawLine.replace(/\r$/, "");
       if (!line || line.startsWith(":")) continue;
       if (line.startsWith("event:")) {
