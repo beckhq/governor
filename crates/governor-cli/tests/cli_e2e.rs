@@ -1,0 +1,175 @@
+use std::path::PathBuf;
+use std::process::Command;
+
+struct DaemonGuard {
+    bin: String,
+    socket: PathBuf,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.bin)
+            .arg("--socket")
+            .arg(&self.socket)
+            .args(["daemon", "stop"])
+            .output();
+    }
+}
+
+fn governor(socket: &PathBuf) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_governor"));
+    cmd.arg("--socket").arg(socket);
+    cmd
+}
+
+#[test]
+fn cli_end_to_end_run_exports_env_verifies_fence_and_tier2_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("e2e.sock");
+    let _guard = DaemonGuard {
+        bin: env!("CARGO_BIN_EXE_governor").to_string(),
+        socket: socket.clone(),
+    };
+
+    // 1. Tier 1 `governor run` transparently auto-starts the daemon, exports GOVERNOR_* vars,
+    // and passes `governor verify` inside the wrapped command.
+    let bin = env!("CARGO_BIN_EXE_governor");
+    let script = format!(
+        "\"{bin}\" --socket \"{}\" verify -r demo --fence \"$GOVERNOR_FENCE\" && printf '%s:%s:%s' \"$GOVERNOR_RESOURCE\" \"$GOVERNOR_FENCE\" \"$GOVERNOR_MODE\"",
+        socket.display()
+    );
+    let run_out = governor(&socket)
+        .args(["run", "-r", "demo", "--", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "run failed: stderr={}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        stdout.contains("demo:1:exclusive"),
+        "unexpected stdout: {stdout}"
+    );
+
+    // After `run` completes, fence 1 must fail verification (exit 1).
+    let stale_verify = governor(&socket)
+        .args(["verify", "-r", "demo", "--fence", "1"])
+        .output()
+        .unwrap();
+    assert!(!stale_verify.status.success());
+
+    // 2. Tier 2 lifecycle: enqueue -> queue bump/reorder -> renew -> status/ls -> release -> audit.
+    let acq = governor(&socket)
+        .args([
+            "--json",
+            "acquire",
+            "-r",
+            "checkout",
+            "--owner",
+            "lane:a",
+            "--ttl",
+            "5m",
+            "--no-wait",
+        ])
+        .output()
+        .unwrap();
+    assert!(acq.status.success());
+    let acq_json: serde_json::Value = serde_json::from_slice(&acq.stdout).unwrap();
+    let lease_id = acq_json["lease"]["lease_id"].as_str().unwrap().to_string();
+    let fence = acq_json["lease"]["fence"].as_u64().unwrap();
+    assert_eq!(fence, 1);
+
+    // Enqueue two waiters asynchronously.
+    for owner in ["lane:b", "lane:c"] {
+        let enq = governor(&socket)
+            .args([
+                "--json", "enqueue", "-r", "checkout", "--owner", owner, "--async",
+            ])
+            .output()
+            .unwrap();
+        assert!(enq.status.success());
+        let v: serde_json::Value = serde_json::from_slice(&enq.stdout).unwrap();
+        assert_eq!(v["type"], "queued");
+    }
+
+    // Bump lane:c to front of queue.
+    let bump = governor(&socket)
+        .args(["queue", "bump", "-r", "checkout", "--owner", "lane:c"])
+        .output()
+        .unwrap();
+    assert!(bump.status.success());
+
+    let qls = governor(&socket)
+        .args(["--json", "queue", "ls", "-r", "checkout"])
+        .output()
+        .unwrap();
+    assert!(qls.status.success());
+    let qls_json: serde_json::Value = serde_json::from_slice(&qls.stdout).unwrap();
+    assert_eq!(qls_json["waiters"][0]["owner"], "lane:c");
+    assert_eq!(qls_json["waiters"][1]["owner"], "lane:b");
+
+    // Renew active lease.
+    let renew = governor(&socket)
+        .args([
+            "--json", "renew", "-r", "checkout", "--lease", &lease_id, "--ttl", "10m",
+        ])
+        .output()
+        .unwrap();
+    assert!(renew.status.success());
+
+    // `ls` alias works cleanly.
+    let ls = governor(&socket).args(["ls"]).output().unwrap();
+    assert!(ls.status.success());
+    let ls_txt = String::from_utf8_lossy(&ls.stdout);
+    assert!(ls_txt.contains("checkout"));
+    assert!(ls_txt.contains("lane:a"));
+
+    // Release lane:a -> promotes lane:c with fence 2.
+    let rel = governor(&socket)
+        .args(["--json", "release", "-r", "checkout", "--lease", &lease_id])
+        .output()
+        .unwrap();
+    assert!(rel.status.success());
+    let rel_json: serde_json::Value = serde_json::from_slice(&rel.stdout).unwrap();
+    assert_eq!(rel_json["promoted_count"], 1);
+
+    let verify_c = governor(&socket)
+        .args(["verify", "-r", "checkout", "--fence", "2"])
+        .output()
+        .unwrap();
+    assert!(verify_c.status.success());
+
+    // Cancel lane:c by owner -> promotes lane:b with fence 3.
+    let cancel_c = governor(&socket)
+        .args(["--json", "cancel", "-r", "checkout", "--owner", "lane:c"])
+        .output()
+        .unwrap();
+    assert!(cancel_c.status.success());
+
+    let verify_b = governor(&socket)
+        .args(["verify", "-r", "checkout", "--fence", "3"])
+        .output()
+        .unwrap();
+    assert!(verify_b.status.success());
+
+    // Audit returns recorded events.
+    let audit = governor(&socket)
+        .args(["--json", "audit", "-r", "checkout", "--limit", "20"])
+        .output()
+        .unwrap();
+    assert!(audit.status.success());
+    let audit_json: serde_json::Value = serde_json::from_slice(&audit.stdout).unwrap();
+    assert!(audit_json["events"].as_array().unwrap().len() >= 6);
+
+    // Daemon status and stop work cleanly.
+    let dstat = governor(&socket)
+        .args(["--json", "daemon", "status"])
+        .output()
+        .unwrap();
+    assert!(dstat.status.success());
+
+    let dstop = governor(&socket).args(["daemon", "stop"]).output().unwrap();
+    assert!(dstop.status.success());
+}

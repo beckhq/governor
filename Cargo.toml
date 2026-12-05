@@ -36,4 +36,5 @@ toml = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 
 governor-core = { path = "crates/governor-core" }
+governor-daemon = { path = "crates/governor-daemon" }
 governor-engine = { path = "crates/governor-engine" }
