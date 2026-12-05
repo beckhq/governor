@@ -128,6 +128,8 @@ mod tests {
                 mode: LeaseMode::Exclusive,
                 priority: 0,
                 ttl_secs: 600,
+                max_shared_readers: None,
+                command: None,
                 meta: BTreeMap::new(),
             })
             .unwrap();

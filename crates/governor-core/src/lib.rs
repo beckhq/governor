@@ -1,9 +1,13 @@
 pub mod clock;
 pub mod config;
+pub mod duration;
+pub mod protocol;
 pub mod secret;
 
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use config::{DaemonConfig, GovernorConfig, HooksConfig, ResourceConfig};
+pub use duration::{format_duration_compact, parse_duration_secs};
+pub use protocol::{RpcRequest, RpcResponse};
 pub use secret::SecretString;
 
 use chrono::{DateTime, Utc};
@@ -59,6 +63,10 @@ pub struct Lease {
     #[serde(default)]
     pub pgids: Vec<i32>,
     #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub max_shared_readers: Option<usize>,
+    #[serde(default)]
     pub meta: BTreeMap<String, String>,
 }
 
@@ -72,6 +80,10 @@ pub struct Waiter {
     pub ttl_secs: u64,
     pub enqueued_at: DateTime<Utc>,
     #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub max_shared_readers: Option<usize>,
+    #[serde(default)]
     pub meta: BTreeMap<String, String>,
 }
 
@@ -83,6 +95,17 @@ pub enum ResourceStatusKind {
     HeldShared,
     HeldExclusive,
     Dirty,
+}
+
+impl fmt::Display for ResourceStatusKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Idle => f.write_str("idle"),
+            Self::HeldShared => f.write_str("held_shared"),
+            Self::HeldExclusive => f.write_str("held_exclusive"),
+            Self::Dirty => f.write_str("dirty"),
+        }
+    }
 }
 
 /// Serializable point-in-time snapshot of a resource.
@@ -105,12 +128,16 @@ pub enum AuditEventKind {
     Renewed,
     Verified,
     VerifyFailed,
+    ReleaseRequested,
     Released,
+    PreconditionFailed,
     PostconditionFailed,
     Expired,
+    Cancelled,
     Reaped,
     Reordered,
     DirtyCleared,
+    HookFailed,
 }
 
 /// Structured audit log record.
@@ -142,4 +169,8 @@ pub enum GovernorError {
     WaiterNotFound(String, String),
     #[error("invalid TTL: {0}s (must be > 0 and <= {1}s)")]
     InvalidTtl(u64, u64),
+    #[error("invalid --max shared readers limit: {0} (must be >= 1)")]
+    InvalidMaxShared(usize),
+    #[error("invalid duration `{0}` (expected seconds or units like 30s, 10m, 1h)")]
+    InvalidDuration(String),
 }
