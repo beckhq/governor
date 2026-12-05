@@ -21,8 +21,8 @@ pub use reaper::{
 };
 pub use server::{DaemonServer, RunningDaemon};
 pub use storage::{
-    AuditLog, StateDirLock, StorageError, ensure_private_dir, load_engine_state, read_pid_file,
-    save_engine_state, write_atomic_private, write_pid_file,
+    AuditLog, StateDirLock, StorageError, ensure_existing_dir, ensure_private_dir,
+    load_engine_state, read_pid_file, save_engine_state, write_atomic_private, write_pid_file,
 };
 
 use std::path::PathBuf;
@@ -61,7 +61,7 @@ mod tests {
     use std::time::Duration;
 
     fn test_paths(dir: &tempfile::TempDir) -> RuntimePaths {
-        let sock = dir.path().join("governor.sock");
+        let sock = dir.path().join("state").join("governor.sock");
         resolve_runtime_paths(Some(&sock), &GovernorConfig::default())
     }
 
@@ -376,16 +376,9 @@ mod tests {
             }
         ));
 
-        let mut got = String::new();
-        for _ in 0..80 {
-            if let Ok(content) = fs::read_to_string(&grant_log)
-                && content == "lane-2:2:991"
-            {
-                got = content;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // Wait deterministically for spawned `on_grant` hook to complete (no polling sleeps).
+        daemon.wait_hooks_idle().await;
+        let got = fs::read_to_string(&grant_log).unwrap_or_default();
         assert_eq!(got, "lane-2:2:991");
 
         daemon.shutdown().await.unwrap();
@@ -429,19 +422,16 @@ mod tests {
             RpcResponse::Granted { .. }
         ));
 
-        let mut lines = Vec::new();
-        for _ in 0..80 {
-            if let Ok(content) = fs::read_to_string(&grant_log) {
-                lines = content.lines().map(String::from).collect();
-                if lines.len() >= 2 {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // Wait deterministically for all spawned `on_grant` hooks to complete (no polling sleeps).
+        daemon.wait_hooks_idle().await;
+        let lines: Vec<String> = fs::read_to_string(&grant_log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
         assert_eq!(lines.len(), 2);
 
-        // Shut down cleanly to ensure all spawned hooks finished before checking count == 2.
+        // Shut down cleanly (drains connections + hooks) and re-check count == 2.
         daemon.shutdown().await.unwrap();
         let final_lines: Vec<String> = fs::read_to_string(&grant_log)
             .unwrap()
@@ -604,6 +594,268 @@ mod tests {
                 assert_eq!(resources[0].active_leases[0].owner, "waiter-2");
             }
             other => panic!("expected status, got {other:?}"),
+        }
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_meta_does_not_trigger_precondition_or_quarantine_healthy_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+
+        let config = GovernorConfig::from_toml_str(
+            r#"
+            [resources.slot.hooks]
+            precondition = "true"
+            "#,
+        )
+        .unwrap();
+
+        let daemon = DaemonServer::start_background(config, paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        let resp = client
+            .request(&RpcRequest::Acquire {
+                resource: "slot".into(),
+                owner: "lane-1".into(),
+                mode: LeaseMode::Exclusive,
+                priority: 0,
+                ttl_secs: Some(60),
+                max_shared_readers: None,
+                command: None,
+                invocation_id: None,
+                try_only: false,
+                meta: BTreeMap::from([("a-b".into(), "1".into()), ("a_b".into(), "2".into())]),
+                wait: false,
+                wait_timeout_secs: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            resp,
+            RpcResponse::Error { ref code, .. } if code == "duplicate_meta_key"
+        ));
+
+        // Resource must remain completely healthy (Idle, not Dirty).
+        let st = client
+            .request(&RpcRequest::Status {
+                resource: Some("slot".into()),
+            })
+            .await
+            .unwrap();
+        match st {
+            RpcResponse::Status { resources } => {
+                assert_eq!(resources[0].status, ResourceStatusKind::Idle);
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_discards_crash_restored_transient_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+
+        // Simulate state persisted prior to a crash containing both a transient waiter and an async waiter.
+        let mut engine = governor_engine::Engine::new(governor_core::SystemClock);
+        engine
+            .acquire_or_enqueue(governor_engine::AcquireRequest {
+                resource: "slot".into(),
+                owner: "holder".into(),
+                mode: LeaseMode::Exclusive,
+                priority: 0,
+                ttl_secs: 300,
+                max_shared_readers: None,
+                command: None,
+                invocation_id: None,
+                try_only: false,
+                transient: false,
+                meta: BTreeMap::new(),
+            })
+            .unwrap();
+        engine
+            .acquire_or_enqueue(governor_engine::AcquireRequest {
+                resource: "slot".into(),
+                owner: "dead-blocking-client".into(),
+                mode: LeaseMode::Exclusive,
+                priority: 10,
+                ttl_secs: 300,
+                max_shared_readers: None,
+                command: None,
+                invocation_id: Some("inv-1".into()),
+                try_only: false,
+                transient: true,
+                meta: BTreeMap::new(),
+            })
+            .unwrap();
+        engine
+            .acquire_or_enqueue(governor_engine::AcquireRequest {
+                resource: "slot".into(),
+                owner: "durable-async-lane".into(),
+                mode: LeaseMode::Exclusive,
+                priority: 0,
+                ttl_secs: 300,
+                max_shared_readers: None,
+                command: None,
+                invocation_id: None,
+                try_only: false,
+                transient: false,
+                meta: BTreeMap::new(),
+            })
+            .unwrap();
+        save_engine_state(&paths.state_path, engine.state()).unwrap();
+
+        let daemon = DaemonServer::start_background(GovernorConfig::default(), paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        let q = client
+            .request(&RpcRequest::QueueLs {
+                resource: "slot".into(),
+            })
+            .await
+            .unwrap();
+        match q {
+            RpcResponse::Queue { waiters, .. } => {
+                assert_eq!(waiters.len(), 1);
+                assert_eq!(waiters[0].owner, "durable-async-lane");
+            }
+            other => panic!("expected queue, got {other:?}"),
+        }
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_cancel_only_cancels_exact_removed_invocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let daemon = DaemonServer::start_background(GovernorConfig::default(), paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        // Hold exclusive lease.
+        let holder = match client
+            .request(&base_acquire("slot", "holder", LeaseMode::Exclusive))
+            .await
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+
+        // Two blocking invocations sharing the same owner `lane-dup`.
+        let c1 = client.clone();
+        let (q1_tx, q1_rx) = tokio::sync::oneshot::channel();
+        let t1 = tokio::spawn(async move {
+            let mut tx = Some(q1_tx);
+            c1.acquire_streaming(
+                &RpcRequest::Acquire {
+                    resource: "slot".into(),
+                    owner: "lane-dup".into(),
+                    mode: LeaseMode::Exclusive,
+                    priority: 0,
+                    ttl_secs: Some(60),
+                    max_shared_readers: None,
+                    command: None,
+                    invocation_id: Some("inv-1".into()),
+                    try_only: false,
+                    meta: BTreeMap::new(),
+                    wait: true,
+                    wait_timeout_secs: Some(5),
+                },
+                |pos| {
+                    if let Some(s) = tx.take() {
+                        let _ = s.send(pos);
+                    }
+                },
+            )
+            .await
+            .unwrap()
+        });
+        q1_rx.await.unwrap();
+
+        let c2 = client.clone();
+        let (q2_tx, q2_rx) = tokio::sync::oneshot::channel();
+        let t2 = tokio::spawn(async move {
+            let mut tx = Some(q2_tx);
+            c2.acquire_streaming(
+                &RpcRequest::Acquire {
+                    resource: "slot".into(),
+                    owner: "lane-dup".into(),
+                    mode: LeaseMode::Exclusive,
+                    priority: 0,
+                    ttl_secs: Some(60),
+                    max_shared_readers: None,
+                    command: None,
+                    invocation_id: Some("inv-2".into()),
+                    try_only: false,
+                    meta: BTreeMap::new(),
+                    wait: true,
+                    wait_timeout_secs: Some(5),
+                },
+                |pos| {
+                    if let Some(s) = tx.take() {
+                        let _ = s.send(pos);
+                    }
+                },
+            )
+            .await
+            .unwrap()
+        });
+        q2_rx.await.unwrap();
+
+        // Cancel one waiter by owner -> must cancel ONLY inv-1, leaving inv-2 waiting!
+        assert!(matches!(
+            client
+                .request(&RpcRequest::QueueCancel {
+                    resource: "slot".into(),
+                    owner: "lane-dup".into(),
+                })
+                .await
+                .unwrap(),
+            RpcResponse::Ok { .. }
+        ));
+
+        let r1 = tokio::time::timeout(Duration::from_secs(2), t1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            r1,
+            RpcResponse::Error { ref code, .. } if code == "cancelled"
+        ));
+
+        // Releasing holder must now grant inv-2 cleanly!
+        assert!(matches!(
+            client
+                .request(&RpcRequest::Release {
+                    resource: "slot".into(),
+                    lease_id: holder.lease_id,
+                })
+                .await
+                .unwrap(),
+            RpcResponse::Released {
+                promoted_count: 1,
+                ..
+            }
+        ));
+        let r2 = tokio::time::timeout(Duration::from_secs(2), t2)
+            .await
+            .unwrap()
+            .unwrap();
+        match r2 {
+            RpcResponse::Granted { lease } => {
+                assert_eq!(lease.invocation_id.as_deref(), Some("inv-2"));
+            }
+            other => panic!("expected inv-2 to be granted, got {other:?}"),
         }
 
         daemon.shutdown().await.unwrap();

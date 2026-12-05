@@ -290,6 +290,17 @@ impl<C: Clock> Engine<C> {
             .unwrap_or_default()
     }
 
+    /// Captures a rollback snapshot of engine state and current pending-event watermark.
+    pub fn snapshot_state(&self) -> (EngineState, usize) {
+        (self.state.clone(), self.events.len())
+    }
+
+    /// Restores engine state and truncates uncommitted audit events after a persistence failure.
+    pub fn restore_state(&mut self, state: EngineState, events_len: usize) {
+        self.state = state;
+        self.events.truncate(events_len);
+    }
+
     /// Returns all resource names that currently have at least one expired active lease.
     pub fn resources_with_expired_leases(&self) -> Vec<String> {
         let now = self.clock.now();
@@ -301,6 +312,25 @@ impl<C: Clock> Engine<C> {
             .collect()
     }
 
+    /// Returns all resource names that currently have persisted pending PGID reap obligations.
+    pub fn resources_with_pending_reaps(&self) -> Vec<String> {
+        self.state
+            .resources
+            .iter()
+            .filter(|(_, entry)| !entry.pending_reap.is_empty())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Returns all persisted pending PGID reap obligations for a single resource.
+    pub fn pending_reaps_for(&self, resource: &str) -> Vec<PendingReap> {
+        self.state
+            .resources
+            .get(resource)
+            .map(|entry| entry.pending_reap.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns all persisted pending PGID reap obligations across all resources (for crash recovery).
     pub fn all_pending_reaps(&self) -> Vec<(String, PendingReap)> {
         let mut out = Vec::new();
@@ -310,6 +340,42 @@ impl<C: Clock> Engine<C> {
             }
         }
         out
+    }
+
+    /// Validates an incoming acquire request BEFORE running side-effectful hooks (such as `precondition`).
+    pub fn validate_acquire_request(&self, req: &AcquireRequest) -> Result<(), GovernorError> {
+        if req.resource.trim().is_empty() {
+            return Err(GovernorError::EmptyResourceName);
+        }
+        if req.owner.trim().is_empty() {
+            return Err(GovernorError::EmptyOwner);
+        }
+        if let Some(0) = req.max_shared_readers {
+            return Err(GovernorError::InvalidMaxShared(0));
+        }
+        validate_meta_keys(&req.meta)?;
+
+        let max_ttl = self
+            .state
+            .resources
+            .get(&req.resource)
+            .map(|entry| entry.policy.max_ttl_secs)
+            .unwrap_or(self.default_max_ttl_secs)
+            .min(MAX_SUPPORTED_TTL_SECS);
+        if req.ttl_secs == 0 || req.ttl_secs > max_ttl {
+            return Err(GovernorError::InvalidTtl(req.ttl_secs, max_ttl));
+        }
+
+        if let Some(entry) = self.state.resources.get(&req.resource)
+            && let Some(reason) = &entry.dirty_reason
+        {
+            return Err(GovernorError::ResourceDirty(
+                req.resource.clone(),
+                reason.clone(),
+            ));
+        }
+
+        Ok(())
     }
 
     /// Marks a persisted pending PGID reap as completed and removes it from the resource.
@@ -347,16 +413,7 @@ impl<C: Clock> Engine<C> {
         &mut self,
         req: AcquireRequest,
     ) -> Result<AcquireOutcome, GovernorError> {
-        if req.resource.trim().is_empty() {
-            return Err(GovernorError::EmptyResourceName);
-        }
-        if req.owner.trim().is_empty() {
-            return Err(GovernorError::EmptyOwner);
-        }
-        if let Some(0) = req.max_shared_readers {
-            return Err(GovernorError::InvalidMaxShared(0));
-        }
-        validate_meta_keys(&req.meta)?;
+        self.validate_acquire_request(&req)?;
 
         let now = self.clock.now();
         let default_max_ttl = self.default_max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
@@ -434,6 +491,7 @@ impl<C: Clock> Engine<C> {
                 req.owner,
                 req.mode,
                 req.ttl_secs,
+                false,
                 req.command,
                 req.max_shared_readers,
                 req.invocation_id,
@@ -636,6 +694,9 @@ impl<C: Clock> Engine<C> {
     }
 
     /// Releases an active lease without immediately promoting queued waiters.
+    ///
+    /// If the lease still has tracked PGIDs, a durable `PendingReap` barrier is recorded so
+    /// no subsequent waiter can be promoted until the daemon verifies/reaps those PGIDs.
     pub fn release_without_promote(
         &mut self,
         resource: &str,
@@ -656,6 +717,15 @@ impl<C: Clock> Engine<C> {
             .ok_or_else(|| GovernorError::LeaseNotFound(lease_id.into(), resource.into()))?;
 
         let removed = entry.active_leases.remove(idx);
+        let reap_targets = collect_tracked_pgids(&removed);
+        if !reap_targets.is_empty() {
+            entry.pending_reap.push(PendingReap {
+                owner: removed.owner.clone(),
+                lease_id: removed.lease_id.clone(),
+                fence: removed.fence,
+                pgids: reap_targets,
+            });
+        }
 
         if let Some(reason) = postcondition_error {
             entry.dirty_reason = Some(reason.clone());
@@ -684,8 +754,52 @@ impl<C: Clock> Engine<C> {
         Ok(removed)
     }
 
+    /// Removes an active lease with tracked PGIDs into a durable `PendingReap` barrier before
+    /// clean release finalization, postcondition hooks, or waiter promotion.
+    pub fn begin_release_reap(
+        &mut self,
+        resource: &str,
+        lease_id: &str,
+    ) -> Result<(Lease, Vec<TrackedPgid>), GovernorError> {
+        let now = self.clock.now();
+        let entry = self
+            .state
+            .resources
+            .get_mut(resource)
+            .ok_or_else(|| GovernorError::LeaseNotFound(lease_id.into(), resource.into()))?;
+
+        let idx = entry
+            .active_leases
+            .iter()
+            .position(|l| l.lease_id == lease_id)
+            .ok_or_else(|| GovernorError::LeaseNotFound(lease_id.into(), resource.into()))?;
+
+        let removed = entry.active_leases.remove(idx);
+        let reap_targets = collect_tracked_pgids(&removed);
+        if !reap_targets.is_empty() {
+            entry.pending_reap.push(PendingReap {
+                owner: removed.owner.clone(),
+                lease_id: removed.lease_id.clone(),
+                fence: removed.fence,
+                pgids: reap_targets.clone(),
+            });
+        }
+        self.events.push(AuditEvent {
+            timestamp: now,
+            resource: resource.to_string(),
+            kind: AuditEventKind::ReleaseRequested,
+            owner: Some(removed.owner.clone()),
+            lease_id: Some(removed.lease_id.clone()),
+            fence: Some(removed.fence),
+            detail: None,
+        });
+        Ok((removed, reap_targets))
+    }
+
     /// Promotes the front waiter of `resource` ONLY if it still matches `(owner, invocation_id)`
     /// and is eligible, binding a checked `precondition` hook to the exact waiter subsequently granted.
+    ///
+    /// Transactional: if minting fails (for example, `FenceExhausted`), the waiter remains queued.
     pub fn promote_specific_waiter(
         &mut self,
         resource: &str,
@@ -708,20 +822,24 @@ impl<C: Clock> Engine<C> {
         if !is_waiter_promotable(entry, front) {
             return Ok(None);
         }
-        let waiter = entry.queue.pop_front().expect("front verified");
+
+        let mut next_entry = entry.clone();
+        let waiter = next_entry.queue.pop_front().expect("front verified");
         let mode = waiter.mode;
         let lease = mint_lease(
-            entry,
+            &mut next_entry,
             resource,
             waiter.owner,
             waiter.mode,
             waiter.ttl_secs,
+            true,
             waiter.command,
             waiter.max_shared_readers,
             waiter.invocation_id,
             waiter.meta,
             now,
         )?;
+        *entry = next_entry;
         self.events.push(AuditEvent {
             timestamp: now,
             resource: resource.to_string(),
@@ -1145,7 +1263,7 @@ fn same_caller(
     existing_owner == req_owner && existing_inv == req_inv
 }
 
-fn collect_tracked_pgids(lease: &Lease) -> Vec<TrackedPgid> {
+pub fn collect_tracked_pgids(lease: &Lease) -> Vec<TrackedPgid> {
     if !lease.tracked_pgids.is_empty() {
         return lease.tracked_pgids.clone();
     }
@@ -1298,6 +1416,7 @@ fn mint_lease(
     owner: String,
     mode: LeaseMode,
     ttl_secs: u64,
+    clamp_ttl_to_policy: bool,
     command: Option<String>,
     max_shared_readers: Option<usize>,
     invocation_id: Option<String>,
@@ -1310,7 +1429,17 @@ fn mint_lease(
         .checked_add(1)
         .ok_or_else(|| GovernorError::FenceExhausted(resource.to_string()))?;
     let max_ttl = entry.policy.max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
-    let expires_at = checked_deadline(now, ttl_secs, max_ttl)?;
+    if max_ttl == 0 || ttl_secs == 0 {
+        return Err(GovernorError::InvalidTtl(ttl_secs, max_ttl));
+    }
+    let effective_ttl = if clamp_ttl_to_policy {
+        ttl_secs.min(max_ttl)
+    } else if ttl_secs > max_ttl {
+        return Err(GovernorError::InvalidTtl(ttl_secs, max_ttl));
+    } else {
+        ttl_secs
+    };
+    let expires_at = checked_deadline(now, effective_ttl, max_ttl)?;
     entry.last_fence = FenceToken(next_fence);
     let fence = entry.last_fence;
     let lease = Lease {
@@ -1342,26 +1471,32 @@ fn promote_waiters(
         return Ok(Vec::new());
     }
 
+    // Clone into a staging copy so a mid-batch failure (e.g. FenceExhausted) leaves
+    // the queue, active leases, fence counter, and audit buffer completely untouched.
+    let mut next_entry = entry.clone();
+    let mut next_events = Vec::new();
     let mut promoted = Vec::new();
-    while let Some(front) = entry.queue.front() {
-        if !is_waiter_promotable(entry, front) {
+
+    while let Some(front) = next_entry.queue.front() {
+        if !is_waiter_promotable(&next_entry, front) {
             break;
         }
-        let waiter = entry.queue.pop_front().expect("front verified");
+        let waiter = next_entry.queue.pop_front().expect("front verified");
         let mode = waiter.mode;
         let lease = mint_lease(
-            entry,
+            &mut next_entry,
             resource,
             waiter.owner,
             waiter.mode,
             waiter.ttl_secs,
+            true,
             waiter.command,
             waiter.max_shared_readers,
             waiter.invocation_id,
             waiter.meta,
             now,
         )?;
-        events.push(AuditEvent {
+        next_events.push(AuditEvent {
             timestamp: now,
             resource: resource.to_string(),
             kind: AuditEventKind::Granted,
@@ -1376,6 +1511,8 @@ fn promote_waiters(
         }
     }
 
+    *entry = next_entry;
+    events.extend(next_events);
     Ok(promoted)
 }
 
@@ -1806,5 +1943,88 @@ mod tests {
             .unwrap();
         let promoted = engine.release("slot", &holder.lease_id, None).unwrap();
         assert_eq!(promoted[0].owner, "lane-2");
+    }
+
+    #[test]
+    fn queued_waiter_ttl_is_clamped_after_max_ttl_lowered_and_fence_exhaustion_is_transactional() {
+        let clk = clock();
+        let mut engine = Engine::new(clk.clone());
+
+        let l1 = match engine
+            .acquire_or_enqueue(req("slot", "holder", LeaseMode::Exclusive))
+            .unwrap()
+        {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        let mut long_waiter = req("slot", "waiter", LeaseMode::Exclusive);
+        long_waiter.ttl_secs = 600;
+        engine.acquire_or_enqueue(long_waiter).unwrap();
+
+        // Lower max_ttl to 60s before promotion.
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [resources.slot]
+            max_ttl = "60s"
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg);
+
+        let promoted = engine.release("slot", &l1.lease_id, None).unwrap();
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(
+            (promoted[0].expires_at - promoted[0].granted_at).num_seconds(),
+            60
+        );
+
+        // Verify fence exhaustion during promotion keeps queued waiter intact.
+        let mut state = engine.state().clone();
+        state.resources.get_mut("slot").unwrap().last_fence = FenceToken(u64::MAX);
+        let mut exhausted = Engine::from_state(clk, state);
+        exhausted
+            .acquire_or_enqueue(AcquireRequest {
+                ttl_secs: 30,
+                ..req("slot", "queued-next", LeaseMode::Exclusive)
+            })
+            .unwrap();
+        exhausted
+            .release_without_promote("slot", &promoted[0].lease_id, None)
+            .unwrap();
+        assert!(matches!(
+            exhausted.promote_resource("slot").unwrap_err(),
+            GovernorError::FenceExhausted(_)
+        ));
+        assert_eq!(exhausted.queue_for("slot").len(), 1);
+        assert_eq!(exhausted.queue_for("slot")[0].owner, "queued-next");
+    }
+
+    #[test]
+    fn release_with_tracked_pgids_creates_pending_reap_barrier() {
+        let mut engine = Engine::new(clock());
+        let l1 = match engine
+            .acquire_or_enqueue(req("slot", "holder", LeaseMode::Exclusive))
+            .unwrap()
+        {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        engine.attach_pgid("slot", &l1.lease_id, 4242).unwrap();
+        engine
+            .acquire_or_enqueue(req("slot", "next", LeaseMode::Exclusive))
+            .unwrap();
+
+        // Direct release must NOT promote while tracked PGIDs remain unreaped!
+        let promoted = engine.release("slot", &l1.lease_id, None).unwrap();
+        assert!(promoted.is_empty());
+        assert_eq!(
+            engine.snapshot_for("slot").unwrap().status,
+            ResourceStatusKind::Reaping
+        );
+
+        engine.complete_reap("slot", &l1.lease_id);
+        let promoted_after = engine.promote_resource("slot").unwrap();
+        assert_eq!(promoted_after.len(), 1);
+        assert_eq!(promoted_after[0].owner, "next");
     }
 }

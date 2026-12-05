@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
-use governor_core::{GovernorConfig, LeaseMode, RpcRequest, RpcResponse};
-use governor_daemon::{DaemonClient, capture_tracked_pgid, reap_pgid};
+use governor_core::{GovernorConfig, LeaseMode, RpcRequest, RpcResponse, TrackedPgid};
+use governor_daemon::{DaemonClient, ReapResult, capture_tracked_pgid, reap_tracked_pgid};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
@@ -152,6 +152,25 @@ pub async fn execute_run(
     let granted_ttl_secs = (lease.expires_at - lease.granted_at).num_seconds().max(1) as u64;
     let renew_every = Duration::from_millis((granted_ttl_secs * 1000 / 3).max(250));
     let grace = Duration::from_secs(config.effective_reap_grace_secs(&lease.resource));
+    let initial_deadline: DateTime<Utc> = lease.expires_at;
+
+    // Fail closed immediately if the lease already reached its deadline before spawning.
+    if Utc::now() >= initial_deadline {
+        let _ = client
+            .request(&RpcRequest::CancelLease {
+                resource: lease.resource.clone(),
+                lease_id: Some(lease.lease_id.clone()),
+                owner: None,
+                reason: Some("lease expired before child spawn".into()),
+            })
+            .await;
+        emit_error(
+            opts.json,
+            "lease_lost",
+            "lease reached local deadline before spawning child",
+        );
+        return ExitCode::from(1);
+    }
 
     // Register signal handlers BEFORE spawning the child so no early signal is missed.
     let mut sig_listener = SignalListener::install();
@@ -197,32 +216,54 @@ pub async fn execute_run(
         }
     };
 
-    let child_pgid = child.id().map(|pid| pid as i32);
-    if let Some(pgid) = child_pgid {
-        let tracked = capture_tracked_pgid(pgid);
-        let attach_res = client
-            .request_with_timeout(
-                &RpcRequest::AttachPgid {
-                    resource: lease.resource.clone(),
-                    lease_id: lease.lease_id.clone(),
-                    pgid: tracked.pgid,
-                    boot_time_secs: tracked.boot_time_secs,
-                    start_time_us: tracked.start_time_us,
-                },
-                Duration::from_secs(5),
-            )
-            .await;
+    let tracked_pgid: Option<TrackedPgid> = child.id().map(|pid| capture_tracked_pgid(pid as i32));
+    if let Some(tracked) = &tracked_pgid {
+        let rem = remaining_until(initial_deadline);
+        let attach_deadline_sleep = tokio::time::sleep(rem);
+        tokio::pin!(attach_deadline_sleep);
+        let attach_timeout = Duration::from_secs(5).min(rem.max(Duration::from_millis(1)));
+        let attach_req = RpcRequest::AttachPgid {
+            resource: lease.resource.clone(),
+            lease_id: lease.lease_id.clone(),
+            pgid: tracked.pgid,
+            boot_time_secs: tracked.boot_time_secs,
+            start_time_us: tracked.start_time_us,
+        };
 
-        let attach_err = match attach_res {
-            Ok(RpcResponse::PgidAttached { .. }) => None,
-            Ok(RpcResponse::Error { message, .. }) => Some(message),
-            Ok(other) => Some(format!("unexpected attach response: {other:?}")),
-            Err(err) => Some(err.to_string()),
+        let attach_err = tokio::select! {
+            _ = &mut attach_deadline_sleep => {
+                Some("lease reached local expiry deadline during PGID attachment".to_string())
+            }
+            sig = sig_listener.recv() => {
+                let _ = reap_child_and_pgid(&mut child, tracked, grace).await;
+                let _ = client.request(&RpcRequest::CancelLease {
+                    resource: lease.resource.clone(),
+                    lease_id: Some(lease.lease_id.clone()),
+                    owner: None,
+                    reason: Some(format!("interrupted by signal {sig} during PGID attachment")),
+                }).await;
+                return ExitCode::from(128u8.saturating_add(sig));
+            }
+            attach_res = client.request_with_timeout(&attach_req, attach_timeout) => {
+                match attach_res {
+                    Ok(RpcResponse::PgidAttached { .. }) => None,
+                    Ok(RpcResponse::Error { message, .. }) => Some(message),
+                    Ok(other) => Some(format!("unexpected attach response: {other:?}")),
+                    Err(err) => Some(err.to_string()),
+                }
+            }
         };
 
         if let Some(reason) = attach_err {
-            let _ = reap_pgid(pgid, grace).await;
-            let _ = child.wait().await;
+            let _ = reap_child_and_pgid(&mut child, tracked, grace).await;
+            let _ = client
+                .request(&RpcRequest::CancelLease {
+                    resource: lease.resource.clone(),
+                    lease_id: Some(lease.lease_id.clone()),
+                    owner: None,
+                    reason: Some(format!("PGID attachment failed: {reason}")),
+                })
+                .await;
             emit_error(
                 opts.json,
                 "pgid_attach_failed",
@@ -232,21 +273,19 @@ pub async fn execute_run(
         }
     }
 
-    // Background heartbeat renewal task: enforces last acknowledged deadline locally and
-    // signals the main runner immediately if the lease is lost, cancelled, or expires.
+    // Background heartbeat renewal task: enforces last acknowledged deadline locally (including
+    // during in-flight renewal RPCs) and signals the main runner immediately on lease loss.
     let (hb_stop_tx, mut hb_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (hb_lost_tx, mut hb_lost_rx) = tokio::sync::oneshot::channel::<String>();
     let hb_client = client.clone();
     let hb_resource = lease.resource.clone();
     let hb_lease_id = lease.lease_id.clone();
-    let initial_deadline: DateTime<Utc> = lease.expires_at;
     let hb_task = tokio::spawn(async move {
         let mut ack_deadline = initial_deadline;
         let mut interval = tokio::time::interval(renew_every);
         interval.tick().await; // skip immediate tick
         loop {
-            let secs_left = (ack_deadline - Utc::now()).num_milliseconds().max(0) as u64;
-            let deadline_sleep = tokio::time::sleep(Duration::from_millis(secs_left));
+            let deadline_sleep = tokio::time::sleep(remaining_until(ack_deadline));
             tokio::pin!(deadline_sleep);
 
             tokio::select! {
@@ -258,9 +297,14 @@ pub async fn execute_run(
                     break;
                 }
                 _ = interval.tick() => {
-                    let rpc_timeout = Duration::from_secs(5).min(
-                        Duration::from_millis(((ack_deadline - Utc::now()).num_milliseconds().max(500)) as u64)
-                    );
+                    let rem = remaining_until(ack_deadline);
+                    if rem.is_zero() {
+                        let _ = hb_lost_tx.send(format!(
+                            "lease `{hb_lease_id}` reached local expiry deadline before renewal"
+                        ));
+                        break;
+                    }
+                    let rpc_timeout = Duration::from_secs(5).min(rem.max(Duration::from_millis(1)));
                     let req = RpcRequest::Renew {
                         resource: hb_resource.clone(),
                         lease_id: hb_lease_id.clone(),
@@ -268,6 +312,12 @@ pub async fn execute_run(
                     };
                     tokio::select! {
                         _ = &mut hb_stop_rx => break,
+                        _ = &mut deadline_sleep => {
+                            let _ = hb_lost_tx.send(format!(
+                                "lease `{hb_lease_id}` reached local expiry deadline during renewal"
+                            ));
+                            break;
+                        }
                         resp = hb_client.request_with_timeout(&req, rpc_timeout) => {
                             match resp {
                                 Ok(RpcResponse::Renewed { lease }) => {
@@ -307,8 +357,28 @@ pub async fn execute_run(
             let _ = hb_stop_tx.send(());
             let _ = hb_task.await;
 
-            if let Some(pgid) = child_pgid {
-                let _ = reap_pgid(pgid, grace).await;
+            if let Some(tracked) = &tracked_pgid {
+                let reap_res = reap_tracked_pgid(tracked, grace).await;
+                if reap_res.still_alive
+                    || reap_res.rejected_unverifiable_identity
+                    || reap_res.rejected_unsafe
+                {
+                    let reason = if reap_res.still_alive {
+                        format!("child PGID {} survived SIGKILL during runner cleanup", tracked.pgid)
+                    } else if reap_res.rejected_unverifiable_identity {
+                        format!("surviving process group {} lacked verifiable leader identity during runner cleanup", tracked.pgid)
+                    } else {
+                        format!("unsafe PGID {} rejected during runner cleanup", tracked.pgid)
+                    };
+                    let _ = client.request(&RpcRequest::CancelLease {
+                        resource: lease.resource.clone(),
+                        lease_id: Some(lease.lease_id.clone()),
+                        owner: None,
+                        reason: Some(reason.clone()),
+                    }).await;
+                    emit_error(opts.json, "reap_failed", &reason);
+                    return ExitCode::from(1);
+                }
             }
 
             // Require explicit Release confirmation; transport or protocol failure fails closed.
@@ -351,10 +421,11 @@ pub async fn execute_run(
         }
         lost = &mut hb_lost_rx => {
             let reason = lost.unwrap_or_else(|_| "heartbeat task terminated unexpectedly".to_string());
-            if let Some(pgid) = child_pgid {
-                let _ = reap_pgid(pgid, grace).await;
+            if let Some(tracked) = &tracked_pgid {
+                let _ = reap_child_and_pgid(&mut child, tracked, grace).await;
+            } else {
+                let _ = child.wait().await;
             }
-            let _ = child.wait().await;
             let _ = hb_task.await;
             emit_error(
                 opts.json,
@@ -367,10 +438,11 @@ pub async fn execute_run(
             let _ = hb_stop_tx.send(());
             let _ = hb_task.await;
 
-            if let Some(pgid) = child_pgid {
-                let _ = reap_pgid(pgid, grace).await;
+            if let Some(tracked) = &tracked_pgid {
+                let _ = reap_child_and_pgid(&mut child, tracked, grace).await;
+            } else {
+                let _ = child.wait().await;
             }
-            let _ = child.wait().await;
             let _ = client.request(&RpcRequest::CancelLease {
                 resource: lease.resource.clone(),
                 lease_id: Some(lease.lease_id.clone()),
@@ -383,6 +455,44 @@ pub async fn execute_run(
     };
 
     ExitCode::from(exit_code)
+}
+
+/// Reaps a tracked child process group while concurrently awaiting `child.wait()` so the
+/// direct child does not linger as a zombie keeping `kill(-pgid, 0)` alive during grace polling.
+async fn reap_child_and_pgid(
+    child: &mut tokio::process::Child,
+    tracked: &TrackedPgid,
+    grace: Duration,
+) -> ReapResult {
+    let reap_fut = reap_tracked_pgid(tracked, grace);
+    tokio::pin!(reap_fut);
+    let mut child_reaped = false;
+    let reap_res = loop {
+        tokio::select! {
+            res = &mut reap_fut => break res,
+            _ = child.wait(), if !child_reaped => {
+                child_reaped = true;
+            }
+        }
+    };
+    if !child_reaped
+        && !reap_res.still_alive
+        && !reap_res.rejected_unsafe
+        && !reap_res.rejected_stale_identity
+        && !reap_res.rejected_unverifiable_identity
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+    }
+    reap_res
+}
+
+fn remaining_until(deadline: DateTime<Utc>) -> Duration {
+    let ms = (deadline - Utc::now()).num_milliseconds();
+    if ms <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(ms as u64)
+    }
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> u8 {

@@ -263,7 +263,7 @@ async fn run_guarded_phase(
     fs::create_dir_all(&fixture_dir).map_err(|e| e.to_string())?;
     init_fixture(&fixture_dir);
 
-    let sock = dir.path().join("bench.sock");
+    let sock = dir.path().join("state").join("bench.sock");
     let paths = resolve_runtime_paths(Some(&sock), &GovernorConfig::default());
     let daemon = DaemonServer::start_background(GovernorConfig::default(), paths.clone())
         .await
@@ -427,7 +427,7 @@ async fn run_shared_pool_phase(
     work_ms: u64,
 ) -> Result<SharedPoolCheck, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let sock = dir.path().join("pool.sock");
+    let sock = dir.path().join("state").join("pool.sock");
     let paths = resolve_runtime_paths(Some(&sock), &GovernorConfig::default());
     let daemon = DaemonServer::start_background(GovernorConfig::default(), paths.clone())
         .await

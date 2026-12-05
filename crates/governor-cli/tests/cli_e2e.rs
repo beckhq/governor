@@ -25,7 +25,7 @@ fn governor(socket: &PathBuf) -> Command {
 #[test]
 fn cli_end_to_end_run_exports_env_verifies_fence_and_tier2_lifecycle() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("e2e.sock");
+    let socket = dir.path().join("state").join("e2e.sock");
     let _guard = DaemonGuard {
         bin: env!("CARGO_BIN_EXE_governor").to_string(),
         socket: socket.clone(),
@@ -177,7 +177,7 @@ fn cli_end_to_end_run_exports_env_verifies_fence_and_tier2_lifecycle() {
 #[test]
 fn cli_run_no_wait_does_not_enqueue_and_hides_cli_args_from_status() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("e2e-run.sock");
+    let socket = dir.path().join("state").join("e2e-run.sock");
     let _guard = DaemonGuard {
         bin: env!("CARGO_BIN_EXE_governor").to_string(),
         socket: socket.clone(),

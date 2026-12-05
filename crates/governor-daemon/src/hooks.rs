@@ -129,23 +129,32 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         match stdout_pipe {
             Some(pipe) => drain_bounded(pipe, MAX_STREAM_RETAIN_BYTES).await,
             None => Vec::new(),
         }
     });
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         match stderr_pipe {
             Some(pipe) => drain_bounded(pipe, MAX_STREAM_RETAIN_BYTES).await,
             None => Vec::new(),
         }
     });
 
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
+    // Apply a single unified deadline across BOTH child exit AND pipe draining so a hook that
+    // backgrounds a subprocess inheriting stdout/stderr (`sleep 3600 & exit 0`) cannot hang.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let completion = tokio::time::timeout_at(deadline, async {
+        let status = child.wait().await?;
+        let stdout = (&mut stdout_task).await.unwrap_or_default();
+        let stderr = (&mut stderr_task).await.unwrap_or_default();
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    })
+    .await;
+
+    match completion {
+        Ok(Ok((status, stdout, stderr))) => {
             let code = status.code();
             let detail = summarize_output(&stdout, &stderr, code);
             HookOutcome {
@@ -158,6 +167,9 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
         Ok(Err(err)) => {
             stdout_task.abort();
             stderr_task.abort();
+            if let Some(pgid) = child_pgid {
+                let _ = reap_pgid(pgid, Duration::from_secs(2)).await;
+            }
             HookOutcome {
                 success: false,
                 exit_code: None,
@@ -169,9 +181,9 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
             if let Some(pgid) = child_pgid {
                 let _ = reap_pgid(pgid, Duration::from_secs(2)).await;
             }
-            let _ = child.wait().await;
             stdout_task.abort();
             stderr_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
             HookOutcome {
                 success: false,
                 exit_code: None,
@@ -302,5 +314,28 @@ mod tests {
         assert!(!out.timed_out);
         assert_eq!(out.exit_code, Some(3));
         assert!(out.detail.contains("dirty tree"));
+    }
+
+    #[tokio::test]
+    async fn hook_timeout_bounds_backgrounded_child_holding_pipes_open() {
+        let ctx = HookContext {
+            resource: "db".to_string(),
+            owner: "lane:1".to_string(),
+            lease_id: "db-f1".to_string(),
+            fence: FenceToken(1),
+            mode: LeaseMode::Exclusive,
+            event: HookEvent::Postcondition,
+            meta: BTreeMap::new(),
+        };
+
+        let started = std::time::Instant::now();
+        let out = run_hook("sleep 30 & exit 0", &ctx, Duration::from_millis(250)).await;
+        assert!(!out.success);
+        assert!(out.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "hook took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

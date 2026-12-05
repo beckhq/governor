@@ -81,6 +81,9 @@ impl DaemonClient {
 
     /// Sends an `Acquire` request with `wait: true`, invoking `on_queued` if the daemon streams
     /// an intermediate `Queued` status before returning the final `Granted` or `Error` response.
+    ///
+    /// Bounds connect, write, initial acknowledgment, and (when `wait_timeout_secs` is set)
+    /// total client-side wait time so an unresponsive daemon can never hang callers indefinitely.
     pub async fn acquire_streaming<F>(
         &self,
         req: &RpcRequest,
@@ -89,6 +92,18 @@ impl DaemonClient {
     where
         F: FnMut(usize),
     {
+        let wait_timeout_secs = match req {
+            RpcRequest::Acquire {
+                wait_timeout_secs, ..
+            } => *wait_timeout_secs,
+            _ => None,
+        };
+        let queue_deadline = wait_timeout_secs.map(|secs| {
+            // Allow small grace for the daemon to deliver its own `wait_timeout` response first.
+            tokio::time::Instant::now()
+                + Duration::from_secs(secs).saturating_add(Duration::from_secs(2))
+        });
+
         let mut stream =
             tokio::time::timeout(DEFAULT_RPC_TIMEOUT, UnixStream::connect(&self.socket_path))
                 .await
@@ -102,14 +117,52 @@ impl DaemonClient {
 
         let mut payload = serde_json::to_string(req)?;
         payload.push('\n');
-        stream.write_all(payload.as_bytes()).await?;
-        stream.flush().await?;
+        tokio::time::timeout(DEFAULT_RPC_TIMEOUT, async {
+            stream.write_all(payload.as_bytes()).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| {
+            DaemonError::Timeout(format!(
+                "timed out writing acquire request to `{}`",
+                self.socket_path.display()
+            ))
+        })??;
 
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
+        let mut saw_queued = false;
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).await?;
+            let read_res = if !saw_queued {
+                // Initial response (either immediate Grant/Error/Busy or Queued ack) is always bounded.
+                let init_deadline = tokio::time::Instant::now() + HOOK_RPC_TIMEOUT;
+                let effective_deadline = match queue_deadline {
+                    Some(qd) => qd.min(init_deadline),
+                    None => init_deadline,
+                };
+                tokio::time::timeout_at(effective_deadline, reader.read_line(&mut line))
+                    .await
+                    .map_err(|_| {
+                        DaemonError::Timeout(format!(
+                            "timed out waiting for initial acquire response from `{}`",
+                            self.socket_path.display()
+                        ))
+                    })?
+            } else if let Some(deadline) = queue_deadline {
+                tokio::time::timeout_at(deadline, reader.read_line(&mut line))
+                    .await
+                    .map_err(|_| {
+                        DaemonError::Timeout(format!(
+                            "client wait deadline exceeded while queued on `{}`",
+                            self.socket_path.display()
+                        ))
+                    })?
+            } else {
+                reader.read_line(&mut line).await
+            };
+
+            let n = read_res?;
             if n == 0 {
                 return Err(DaemonError::Protocol(
                     "daemon closed connection while waiting for lease".to_string(),
@@ -118,6 +171,7 @@ impl DaemonClient {
             let resp: RpcResponse = serde_json::from_str(line.trim())?;
             match resp {
                 RpcResponse::Queued { position, .. } => {
+                    saw_queued = true;
                     on_queued(position);
                 }
                 terminal => return Ok(terminal),

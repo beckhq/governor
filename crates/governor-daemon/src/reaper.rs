@@ -7,6 +7,7 @@ pub struct ReapResult {
     pub pgid: i32,
     pub rejected_unsafe: bool,
     pub rejected_stale_identity: bool,
+    pub rejected_unverifiable_identity: bool,
     pub already_exited: bool,
     pub sent_sigterm: bool,
     pub sent_sigkill: bool,
@@ -135,6 +136,9 @@ pub fn capture_tracked_pgid(pgid: i32) -> TrackedPgid {
 }
 
 /// Validates a client-supplied PGID attachment before recording it on a lease.
+///
+/// Fails closed if host boot time or live leader start time cannot be verified, or if
+/// the client's start time does not exactly match the live leader process.
 pub fn validate_pgid_attachment(
     pgid: i32,
     boot_time_secs: Option<u64>,
@@ -143,26 +147,28 @@ pub fn validate_pgid_attachment(
     if !is_safe_target_pgid(pgid) {
         return Err(format!("unsafe target PGID `{pgid}`"));
     }
-    let now_boot = current_boot_time_secs();
-    if let (Some(rec), Some(cur)) = (boot_time_secs, now_boot)
-        && (cur as i64 - rec as i64).abs() > 2
+    let now_boot = current_boot_time_secs()
+        .ok_or_else(|| format!("cannot verify host boot time for PGID `{pgid}`"))?;
+    if let Some(rec) = boot_time_secs
+        && (now_boot as i64 - rec as i64).abs() > 1
     {
         return Err(format!(
-            "stale boot timestamp for PGID `{pgid}` (recorded {rec}, current {cur})"
+            "stale boot timestamp for PGID `{pgid}` (recorded {rec}, current {now_boot})"
         ));
     }
-    let live_start = process_start_time_us(pgid);
-    if let (Some(rec), Some(live)) = (start_time_us, live_start)
-        && (live as i64 - rec as i64).abs() > 5_000_000
+    let live_start = process_start_time_us(pgid)
+        .ok_or_else(|| format!("cannot verify live leader start time for PGID `{pgid}`"))?;
+    if let Some(rec) = start_time_us
+        && live_start != rec
     {
         return Err(format!(
-            "process start time mismatch for PGID `{pgid}` (possible PID reuse)"
+            "process start time mismatch for PGID `{pgid}` (recorded {rec}, live {live_start}; possible PID reuse)"
         ));
     }
     Ok(TrackedPgid {
         pgid,
-        boot_time_secs: boot_time_secs.or(now_boot),
-        start_time_us: start_time_us.or(live_start),
+        boot_time_secs: Some(boot_time_secs.unwrap_or(now_boot)),
+        start_time_us: Some(start_time_us.unwrap_or(live_start)),
     })
 }
 
@@ -188,31 +194,45 @@ pub fn is_pgid_alive(pgid: i32) -> bool {
     }
 }
 
-/// Checks whether a persisted `TrackedPgid` still matches the host boot & leader start time.
-fn identity_matches(tracked: &TrackedPgid) -> bool {
-    if let (Some(rec_boot), Some(cur_boot)) = (tracked.boot_time_secs, current_boot_time_secs())
-        && (cur_boot as i64 - rec_boot as i64).abs() > 2
-    {
-        return false;
-    }
-    if let (Some(rec_start), Some(live_start)) =
-        (tracked.start_time_us, process_start_time_us(tracked.pgid))
-        && (live_start as i64 - rec_start as i64).abs() > 5_000_000
-    {
-        return false;
-    }
-    true
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityVerdict {
+    Verified,
+    Stale,
+    Unverifiable,
 }
 
-/// Reaps a boot/start-time anchored PGID (`SIGTERM` -> `grace` -> `SIGKILL`).
+/// Fail-closed check whether a persisted `TrackedPgid` still matches the host boot time
+/// and exact leader process start time. Missing anchors or missing live leader info return
+/// `Unverifiable` rather than allowing blind signalling.
+fn verify_tracked_identity(tracked: &TrackedPgid) -> IdentityVerdict {
+    let (Some(rec_boot), Some(rec_start)) = (tracked.boot_time_secs, tracked.start_time_us) else {
+        return IdentityVerdict::Unverifiable;
+    };
+    let Some(cur_boot) = current_boot_time_secs() else {
+        return IdentityVerdict::Unverifiable;
+    };
+    if (cur_boot as i64 - rec_boot as i64).abs() > 1 {
+        return IdentityVerdict::Stale;
+    }
+    match process_start_time_us(tracked.pgid) {
+        Some(live_start) if live_start == rec_start => IdentityVerdict::Verified,
+        Some(_) => IdentityVerdict::Stale,
+        None => IdentityVerdict::Unverifiable,
+    }
+}
+
+/// Reaps a boot/start-time anchored PGID (`SIGTERM` -> `grace` -> `SIGKILL`), re-verifying
+/// exact identity before both `SIGTERM` and `SIGKILL`.
 ///
-/// Refuses to signal stale post-reboot or PID-reused identities.
+/// Refuses to signal stale post-reboot, PID-reused, or unverifiable (unanchored/leaderless) PGIDs.
 pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapResult {
-    if !is_safe_target_pgid(tracked.pgid) {
+    let pgid = tracked.pgid;
+    if !is_safe_target_pgid(pgid) {
         return ReapResult {
-            pgid: tracked.pgid,
+            pgid,
             rejected_unsafe: true,
             rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -220,11 +240,52 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
         };
     }
 
-    if !identity_matches(tracked) {
+    match verify_tracked_identity(tracked) {
+        IdentityVerdict::Stale => {
+            return ReapResult {
+                pgid,
+                rejected_unsafe: false,
+                rejected_stale_identity: true,
+                rejected_unverifiable_identity: false,
+                already_exited: true,
+                sent_sigterm: false,
+                sent_sigkill: false,
+                still_alive: false,
+            };
+        }
+        IdentityVerdict::Unverifiable => {
+            if !is_pgid_alive(pgid) {
+                return ReapResult {
+                    pgid,
+                    rejected_unsafe: false,
+                    rejected_stale_identity: false,
+                    rejected_unverifiable_identity: false,
+                    already_exited: true,
+                    sent_sigterm: false,
+                    sent_sigkill: false,
+                    still_alive: false,
+                };
+            }
+            return ReapResult {
+                pgid,
+                rejected_unsafe: false,
+                rejected_stale_identity: false,
+                rejected_unverifiable_identity: true,
+                already_exited: false,
+                sent_sigterm: false,
+                sent_sigkill: false,
+                still_alive: false,
+            };
+        }
+        IdentityVerdict::Verified => {}
+    }
+
+    if !is_pgid_alive(pgid) {
         return ReapResult {
-            pgid: tracked.pgid,
+            pgid,
             rejected_unsafe: false,
-            rejected_stale_identity: true,
+            rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
             already_exited: true,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -232,7 +293,127 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
         };
     }
 
-    reap_pgid(tracked.pgid, grace).await
+    #[cfg(unix)]
+    {
+        // SAFETY: `pgid` passed safety check + exact identity verification immediately above.
+        let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if !is_pgid_alive(pgid) {
+                return ReapResult {
+                    pgid,
+                    rejected_unsafe: false,
+                    rejected_stale_identity: false,
+                    rejected_unverifiable_identity: false,
+                    already_exited: false,
+                    sent_sigterm: true,
+                    sent_sigkill: false,
+                    still_alive: false,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        if !is_pgid_alive(pgid) {
+            return ReapResult {
+                pgid,
+                rejected_unsafe: false,
+                rejected_stale_identity: false,
+                rejected_unverifiable_identity: false,
+                already_exited: false,
+                sent_sigterm: true,
+                sent_sigkill: false,
+                still_alive: false,
+            };
+        }
+
+        // Re-verify exact identity right before escalating to SIGKILL in case the leader
+        // exited and the OS recycled its PID during the grace window.
+        match verify_tracked_identity(tracked) {
+            IdentityVerdict::Stale => {
+                return ReapResult {
+                    pgid,
+                    rejected_unsafe: false,
+                    rejected_stale_identity: true,
+                    rejected_unverifiable_identity: false,
+                    already_exited: true,
+                    sent_sigterm: true,
+                    sent_sigkill: false,
+                    still_alive: false,
+                };
+            }
+            IdentityVerdict::Unverifiable => {
+                if !is_pgid_alive(pgid) {
+                    return ReapResult {
+                        pgid,
+                        rejected_unsafe: false,
+                        rejected_stale_identity: false,
+                        rejected_unverifiable_identity: false,
+                        already_exited: false,
+                        sent_sigterm: true,
+                        sent_sigkill: false,
+                        still_alive: false,
+                    };
+                }
+                return ReapResult {
+                    pgid,
+                    rejected_unsafe: false,
+                    rejected_stale_identity: false,
+                    rejected_unverifiable_identity: true,
+                    already_exited: false,
+                    sent_sigterm: true,
+                    sent_sigkill: false,
+                    still_alive: false,
+                };
+            }
+            IdentityVerdict::Verified => {}
+        }
+
+        // SAFETY: `pgid` was just re-verified against exact boot + start-time identity.
+        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let kill_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < kill_deadline {
+            if !is_pgid_alive(pgid) {
+                return ReapResult {
+                    pgid,
+                    rejected_unsafe: false,
+                    rejected_stale_identity: false,
+                    rejected_unverifiable_identity: false,
+                    already_exited: false,
+                    sent_sigterm: true,
+                    sent_sigkill: true,
+                    still_alive: false,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        ReapResult {
+            pgid,
+            rejected_unsafe: false,
+            rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
+            already_exited: false,
+            sent_sigterm: true,
+            sent_sigkill: true,
+            still_alive: is_pgid_alive(pgid),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        ReapResult {
+            pgid,
+            rejected_unsafe: true,
+            rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
+            already_exited: false,
+            sent_sigterm: false,
+            sent_sigkill: false,
+            still_alive: false,
+        }
+    }
 }
 
 /// Reaps a single recorded POSIX process group (`SIGTERM` -> `grace` -> `SIGKILL`).
@@ -245,6 +426,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             pgid,
             rejected_unsafe: true,
             rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -257,6 +439,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             pgid,
             rejected_unsafe: false,
             rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
             already_exited: true,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -275,6 +458,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
                     pgid,
                     rejected_unsafe: false,
                     rejected_stale_identity: false,
+                    rejected_unverifiable_identity: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: false,
@@ -289,6 +473,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
                 pgid,
                 rejected_unsafe: false,
                 rejected_stale_identity: false,
+                rejected_unverifiable_identity: false,
                 already_exited: false,
                 sent_sigterm: true,
                 sent_sigkill: false,
@@ -305,6 +490,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
                     pgid,
                     rejected_unsafe: false,
                     rejected_stale_identity: false,
+                    rejected_unverifiable_identity: false,
                     already_exited: false,
                     sent_sigterm: true,
                     sent_sigkill: true,
@@ -318,6 +504,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             pgid,
             rejected_unsafe: false,
             rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
             already_exited: false,
             sent_sigterm: true,
             sent_sigkill: true,
@@ -332,6 +519,7 @@ pub async fn reap_pgid(pgid: i32, grace: Duration) -> ReapResult {
             pgid,
             rejected_unsafe: true,
             rejected_stale_identity: false,
+            rejected_unverifiable_identity: false,
             already_exited: false,
             sent_sigterm: false,
             sent_sigkill: false,
@@ -393,6 +581,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_unverifiable_and_mismatched_start_time_on_live_pgid() {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("10");
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pgid = child.id().expect("pid") as i32;
+        let real = capture_tracked_pgid(pgid);
+
+        // Missing identity anchors must fail closed as unverifiable without signalling.
+        let unanchored = TrackedPgid {
+            pgid,
+            boot_time_secs: None,
+            start_time_us: None,
+        };
+        let res_unanchored = reap_tracked_pgid(&unanchored, Duration::from_millis(10)).await;
+        assert!(res_unanchored.rejected_unverifiable_identity);
+        assert!(!res_unanchored.sent_sigterm);
+        assert!(is_pgid_alive(pgid));
+
+        // Even a 1-microsecond start-time drift must be rejected as stale (exact equality).
+        let drifted = TrackedPgid {
+            pgid,
+            boot_time_secs: real.boot_time_secs,
+            start_time_us: real.start_time_us.map(|t| t.saturating_add(1)),
+        };
+        let res_drifted = reap_tracked_pgid(&drifted, Duration::from_millis(10)).await;
+        assert!(res_drifted.rejected_stale_identity);
+        assert!(!res_drifted.sent_sigterm);
+        assert!(is_pgid_alive(pgid));
+
+        // Clean up using exact captured identity while concurrently reaping the child zombie.
+        let (res_ok, _) = tokio::join!(
+            reap_tracked_pgid(&real, Duration::from_millis(200)),
+            child.wait()
+        );
+        assert!(!res_ok.rejected_stale_identity);
+        assert!(!res_ok.rejected_unverifiable_identity);
+        assert!(res_ok.sent_sigterm);
+        assert!(!res_ok.still_alive);
+    }
+
+    #[tokio::test]
     #[ignore = "OS process-reaping test: run with GOVERNOR_INTEGRATION_TESTS=1 cargo test -- --ignored"]
     async fn reaps_stubborn_child_process_group_with_sigterm_then_sigkill() {
         if std::env::var("GOVERNOR_INTEGRATION_TESTS").ok().as_deref() != Some("1") {
@@ -420,13 +658,17 @@ mod tests {
         assert!(is_pgid_alive(pgid));
 
         let tracked = capture_tracked_pgid(pgid);
-        let result = reap_tracked_pgid(&tracked, Duration::from_millis(150)).await;
-        let _ = child.wait().await;
+        let (result, _) = tokio::join!(
+            reap_tracked_pgid(&tracked, Duration::from_millis(150)),
+            child.wait()
+        );
 
         assert!(!result.rejected_unsafe);
         assert!(!result.rejected_stale_identity);
+        assert!(!result.rejected_unverifiable_identity);
         assert!(result.sent_sigterm);
         assert!(result.sent_sigkill);
+        assert!(!result.still_alive);
         assert!(!is_pgid_alive(pgid));
     }
 }

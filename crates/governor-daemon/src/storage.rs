@@ -82,8 +82,44 @@ fn reject_symlink_if_exists(path: &Path) -> Result<(), StorageError> {
     }
 }
 
-/// Ensures `dir` exists as a real (non-symlink) directory. Sets mode `0700` when created
-/// without clobbering permissions on pre-existing shared directories (e.g. `/tmp`).
+/// Ensures a non-private parent directory (such as a shared socket directory like `/tmp`)
+/// exists as a real, non-symlink directory without mutating its existing permissions.
+pub fn ensure_existing_dir(dir: &Path) -> Result<(), StorageError> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::UnsafePath(
+                    dir.to_path_buf(),
+                    "directory path is a symlink".to_string(),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(StorageError::UnsafePath(
+                    dir.to_path_buf(),
+                    "path exists and is not a directory".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(StorageError::Io(err)),
+    }
+}
+
+/// Ensures `dir` exists as a real, non-symlink private state directory owned by the current
+/// user with mode `0700` (no group or world permissions). Rejects shared/writable directories
+/// such as `/tmp` rather than silently accepting or chmodding them.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), StorageError> {
     if dir.as_os_str().is_empty() || dir == Path::new(".") {
         return Ok(());
@@ -101,6 +137,32 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), StorageError> {
                     dir.to_path_buf(),
                     "path exists and is not a directory".to_string(),
                 ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    return Err(StorageError::UnsafePath(
+                        dir.to_path_buf(),
+                        format!(
+                            "private state directory is owned by uid {}, expected {}",
+                            meta.uid(),
+                            euid
+                        ),
+                    ));
+                }
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o077) != 0 {
+                    return Err(StorageError::UnsafePath(
+                        dir.to_path_buf(),
+                        format!(
+                            "private state directory has unsafe permissions {:04o} (must be 0700)",
+                            mode
+                        ),
+                    ));
+                }
             }
             Ok(())
         }
@@ -338,7 +400,7 @@ mod tests {
     #[test]
     fn audit_log_appends_and_tails_filtered_jsonl_lines() {
         let dir = tempfile::tempdir().unwrap();
-        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let log = AuditLog::new(dir.path().join("state").join("audit.jsonl"));
         let ts = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
 
         log.append(&[
@@ -386,12 +448,32 @@ mod tests {
     #[test]
     fn rejects_symlink_targets_for_state_and_audit() {
         let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        ensure_private_dir(&state_dir).unwrap();
         let target = dir.path().join("real.txt");
         fs::write(&target, "keep").unwrap();
-        let link = dir.path().join("state.json");
+        let link = state_dir.join("state.json");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let err = write_atomic_private(&link, b"{}").unwrap_err();
         assert!(matches!(err, StorageError::UnsafePath(_, _)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_rejects_world_or_group_accessible_existing_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let unsafe_dir = dir.path().join("shared-state");
+        fs::create_dir(&unsafe_dir).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = ensure_private_dir(&unsafe_dir).unwrap_err();
+        assert!(matches!(err, StorageError::UnsafePath(_, _)));
+
+        // Non-private socket parent check accepts it without mutating mode.
+        ensure_existing_dir(&unsafe_dir).unwrap();
+        let mode = fs::metadata(&unsafe_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 }
