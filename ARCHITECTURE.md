@@ -69,7 +69,7 @@ Governor never embeds repository, database, or harness logic. Operators attach o
 |---|---|---|
 | `precondition` | Before granting or promoting an `Exclusive` lease | Non-zero exit or timeout aborts the grant and marks the resource `Dirty` |
 | `postcondition` | Before finalizing an `Exclusive` release | Non-zero exit or timeout rejects clean release and marks the resource `Dirty` until remediated (`clear-dirty`) |
-| `on_grant` | After a queued waiter is promoted to active holder | Runs asynchronously with bounded timeout; audit-logged (`hook_failed`) on failure |
+| `on_grant` | After a new lease is granted (immediately or promoted from the queue) | Runs asynchronously with bounded timeout; audit-logged (`hook_failed`) on failure |
 | `on_expire` | After a lease expires and tracked PGIDs are reaped | Runs asynchronously with bounded timeout; audit-logged (`hook_failed`) on failure |
 
 Every hook runs in its own POSIX process group (reaped on timeout) and receives `GOVERNOR_RESOURCE`, `GOVERNOR_OWNER`, `GOVERNOR_LEASE_ID`, `GOVERNOR_FENCE`, `GOVERNOR_MODE`, `GOVERNOR_EVENT`, and sanitized `GOVERNOR_META_<KEY>` variables.

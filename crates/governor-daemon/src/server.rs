@@ -609,6 +609,12 @@ where
 
         let acquire_result = {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
+            let fence_before = engine
+                .state()
+                .resources
+                .get(&params.resource)
+                .map(|r| r.last_fence)
+                .unwrap_or(FenceToken(0));
             match engine.acquire_or_enqueue(AcquireRequest {
                 resource: params.resource.clone(),
                 owner: params.owner.clone(),
@@ -620,15 +626,21 @@ where
                 meta: params.meta.clone(),
             }) {
                 Ok(out) => match shared.persist_locked(&mut engine) {
-                    Ok(()) => Ok(out),
+                    Ok(()) => {
+                        let fresh_grant = matches!(
+                            &out,
+                            AcquireOutcome::Granted { lease } if lease.fence != fence_before
+                        );
+                        Ok((out, fresh_grant))
+                    }
                     Err(err) => Err(internal_error(err)),
                 },
                 Err(err) => Err(domain_error(err)),
             }
         };
 
-        let outcome = match acquire_result {
-            Ok(out) => out,
+        let (outcome, fresh_grant) = match acquire_result {
+            Ok(pair) => pair,
             Err(err_resp) => {
                 write_response(writer, &err_resp).await?;
                 return Ok(());
@@ -637,6 +649,9 @@ where
 
         match outcome {
             AcquireOutcome::Granted { lease } => {
+                if fresh_grant {
+                    spawn_on_grant_hook(shared, lease.clone());
+                }
                 write_response(writer, &RpcResponse::Granted { lease }).await?;
                 return Ok(());
             }
@@ -1026,41 +1041,44 @@ async fn promote_and_notify_locked(shared: &Arc<DaemonShared>, resource: &str) -
 fn dispatch_promoted(shared: &Arc<DaemonShared>, promoted: Vec<Lease>) {
     for lease in promoted {
         shared.notify_waiter_granted(&lease);
+        spawn_on_grant_hook(shared, lease);
+    }
+}
 
-        if let Some(cmd) = shared
-            .config
-            .hooks_for(&lease.resource)
-            .and_then(|h| h.on_grant.clone())
-        {
-            let hook_shared = Arc::clone(shared);
-            let timeout =
-                Duration::from_secs(shared.config.effective_hook_timeout_secs(&lease.resource));
-            tokio::spawn(async move {
-                let ctx = HookContext {
-                    resource: lease.resource.clone(),
-                    owner: lease.owner.clone(),
-                    lease_id: lease.lease_id.clone(),
-                    fence: lease.fence,
-                    mode: lease.mode,
-                    event: HookEvent::OnGrant,
-                    meta: lease.meta.clone(),
-                };
-                let outcome = run_hook(&cmd, &ctx, timeout).await;
-                if !outcome.success {
-                    let mut engine = hook_shared.engine.lock().expect("engine mutex poisoned");
-                    engine.record_event(
-                        &lease.resource,
-                        AuditEventKind::HookFailed,
-                        Some(lease.owner),
-                        Some(lease.lease_id),
-                        Some(lease.fence),
-                        Some(format!("on_grant: {}", outcome.detail)),
-                    );
-                    let events = engine.drain_events();
-                    let _ = hook_shared.audit_log.append(&events);
-                }
-            });
-        }
+fn spawn_on_grant_hook(shared: &Arc<DaemonShared>, lease: Lease) {
+    if let Some(cmd) = shared
+        .config
+        .hooks_for(&lease.resource)
+        .and_then(|h| h.on_grant.clone())
+    {
+        let hook_shared = Arc::clone(shared);
+        let timeout =
+            Duration::from_secs(shared.config.effective_hook_timeout_secs(&lease.resource));
+        tokio::spawn(async move {
+            let ctx = HookContext {
+                resource: lease.resource.clone(),
+                owner: lease.owner.clone(),
+                lease_id: lease.lease_id.clone(),
+                fence: lease.fence,
+                mode: lease.mode,
+                event: HookEvent::OnGrant,
+                meta: lease.meta.clone(),
+            };
+            let outcome = run_hook(&cmd, &ctx, timeout).await;
+            if !outcome.success {
+                let mut engine = hook_shared.engine.lock().expect("engine mutex poisoned");
+                engine.record_event(
+                    &lease.resource,
+                    AuditEventKind::HookFailed,
+                    Some(lease.owner),
+                    Some(lease.lease_id),
+                    Some(lease.fence),
+                    Some(format!("on_grant: {}", outcome.detail)),
+                );
+                let events = engine.drain_events();
+                let _ = hook_shared.audit_log.append(&events);
+            }
+        });
     }
 }
 

@@ -348,11 +348,11 @@ mod tests {
             }
         ));
 
-        // Poll briefly for async on_grant hook file write.
+        // Poll briefly for async on_grant hook file write for promoted lane-2.
         let mut got = String::new();
         for _ in 0..40 {
             if let Ok(content) = fs::read_to_string(&grant_log)
-                && !content.is_empty()
+                && content == "lane-2:2:991"
             {
                 got = content;
                 break;
@@ -360,6 +360,70 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(got, "lane-2:2:991");
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn on_grant_fires_on_immediate_fresh_grant_but_not_idempotent_reacquire() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let grant_log = dir.path().join("immediate-grant.log");
+
+        let toml_str = format!(
+            r#"
+            [resources.slot-b.hooks]
+            on_grant = "printf '%s:%s\n' \"$GOVERNOR_OWNER\" \"$GOVERNOR_FENCE\" >> '{}'"
+            "#,
+            grant_log.display(),
+        );
+        let config = GovernorConfig::from_toml_str(&toml_str).unwrap();
+
+        let daemon = DaemonServer::start_background(config, paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        let req = RpcRequest::Acquire {
+            resource: "slot-b".into(),
+            owner: "lane-1".into(),
+            mode: LeaseMode::Exclusive,
+            priority: 0,
+            ttl_secs: Some(300),
+            max_shared_readers: None,
+            command: None,
+            meta: BTreeMap::new(),
+            wait: false,
+            wait_timeout_secs: None,
+        };
+
+        // First call grants immediately -> on_grant must fire once.
+        assert!(matches!(
+            client.request(&req).await.unwrap(),
+            RpcResponse::Granted { .. }
+        ));
+
+        let mut lines = Vec::new();
+        for _ in 0..40 {
+            if let Ok(content) = fs::read_to_string(&grant_log) {
+                lines = content.lines().map(String::from).collect();
+                if !lines.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(lines, vec!["lane-1:1"]);
+
+        // Second idempotent call returns same lease -> must NOT fire on_grant a second time.
+        assert!(matches!(
+            client.request(&req).await.unwrap(),
+            RpcResponse::Granted { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let content_after = fs::read_to_string(&grant_log).unwrap();
+        let lines_after: Vec<&str> = content_after.lines().collect();
+        assert_eq!(lines_after, vec!["lane-1:1"]);
 
         daemon.shutdown().await.unwrap();
     }
