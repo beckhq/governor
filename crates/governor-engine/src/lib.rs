@@ -57,6 +57,10 @@ pub struct PromotableCandidate {
 ///
 /// While non-empty on a resource, no new grants or waiter promotions are permitted until
 /// reaping is confirmed complete (or the operator explicitly clears `Dirty`).
+fn default_pending_reap_mode() -> LeaseMode {
+    LeaseMode::Exclusive
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingReap {
     pub owner: String,
@@ -67,6 +71,15 @@ pub struct PendingReap {
     /// If the daemon crashes before finalizing the postcondition, recovery quarantines `Dirty`.
     #[serde(default)]
     pub requires_postcondition: bool,
+    /// Originating pool (if acquired through a named pool) for `on_dirty` hook propagation.
+    #[serde(default)]
+    pub pool: Option<String>,
+    /// Originating lease mode for `on_dirty` hook propagation.
+    #[serde(default = "default_pending_reap_mode")]
+    pub mode: LeaseMode,
+    /// Originating caller metadata for `on_dirty` hook propagation.
+    #[serde(default)]
+    pub meta: BTreeMap<String, String>,
 }
 
 /// Serializable resource policy enforced by the pure engine.
@@ -79,6 +92,11 @@ pub struct ResourcePolicy {
     /// unverified dirty state.
     #[serde(default)]
     pub quarantine_on_expire: bool,
+    /// Explicit per-resource `quarantine_on_expire` override from `[resources.<name>]`.
+    /// When `Some(false)`, prevents a containing pool's `postcondition` from silently overriding
+    /// the resource's explicit opt-out.
+    #[serde(default)]
+    pub quarantine_on_expire_override: Option<bool>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -93,6 +111,7 @@ impl Default for ResourcePolicy {
             max_ttl_secs: 3600,
             max_shared_readers: None,
             quarantine_on_expire: false,
+            quarantine_on_expire_override: None,
             description: None,
             meta: BTreeMap::new(),
             idle_warn_after_secs: None,
@@ -268,6 +287,7 @@ impl<C: Clock> Engine<C> {
             max_ttl_secs: global_max,
             max_shared_readers: None,
             quarantine_on_expire: config.daemon.hooks.postcondition.is_some(),
+            quarantine_on_expire_override: None,
             description: None,
             meta: BTreeMap::new(),
             idle_warn_after_secs: config.daemon.idle_warn_after_secs,
@@ -282,12 +302,17 @@ impl<C: Clock> Engine<C> {
         }
 
         for name in all_resources {
+            let explicit_quarantine = config
+                .resources
+                .get(&name)
+                .and_then(|r| r.quarantine_on_expire);
             let policy = ResourcePolicy {
                 max_ttl_secs: config
                     .effective_max_ttl_secs(&name)
                     .min(MAX_SUPPORTED_TTL_SECS),
                 max_shared_readers: config.effective_max_shared_readers(&name),
                 quarantine_on_expire: config.effective_quarantine_on_expire(&name),
+                quarantine_on_expire_override: explicit_quarantine,
                 description: config
                     .resources
                     .get(&name)
@@ -1079,7 +1104,10 @@ impl<C: Clock> Engine<C> {
             return self.acquire_or_enqueue(req);
         }
 
-        let effective_quarantine = entry.policy.quarantine_on_expire || pool_quarantine;
+        let effective_quarantine = entry
+            .policy
+            .quarantine_on_expire_override
+            .unwrap_or(entry.policy.quarantine_on_expire || pool_quarantine);
         let lease = mint_lease(
             entry,
             member,
@@ -1586,6 +1614,9 @@ impl<C: Clock> Engine<C> {
                 fence: removed.fence,
                 pgids: reap_targets,
                 requires_postcondition: false,
+                pool: removed.pool.clone(),
+                mode: removed.mode,
+                meta: removed.meta.clone(),
             });
         }
 
@@ -1651,6 +1682,9 @@ impl<C: Clock> Engine<C> {
                 fence: removed.fence,
                 pgids: reap_targets.clone(),
                 requires_postcondition,
+                pool: removed.pool.clone(),
+                mode: removed.mode,
+                meta: removed.meta.clone(),
             });
         }
         self.events.push(AuditEvent {
@@ -1720,7 +1754,10 @@ impl<C: Clock> Engine<C> {
 
         let mode = waiter.mode;
         let waiter_actor = waiter.actor_token_id.clone();
-        let effective_quarantine = next_entry.policy.quarantine_on_expire || pool_quarantine;
+        let effective_quarantine = next_entry
+            .policy
+            .quarantine_on_expire_override
+            .unwrap_or(next_entry.policy.quarantine_on_expire || pool_quarantine);
         let lease = mint_lease(
             &mut next_entry,
             resource,
@@ -2047,11 +2084,17 @@ impl<C: Clock> Engine<C> {
                 fence: removed.fence,
                 pgids: reap_targets,
                 requires_postcondition: false,
+                pool: removed.pool.clone(),
+                mode: removed.mode,
+                meta: removed.meta.clone(),
             });
         }
 
         if removed.mode == LeaseMode::Exclusive
-            && (removed.quarantine_on_expire || entry.policy.quarantine_on_expire)
+            && entry
+                .policy
+                .quarantine_on_expire_override
+                .unwrap_or(removed.quarantine_on_expire || entry.policy.quarantine_on_expire)
         {
             entry.dirty_reason = Some(
                 reason
@@ -2155,7 +2198,10 @@ impl<C: Clock> Engine<C> {
             let mut should_quarantine = false;
             for lease in &expired_here {
                 if lease.mode == LeaseMode::Exclusive
-                    && (lease.quarantine_on_expire || entry.policy.quarantine_on_expire)
+                    && entry
+                        .policy
+                        .quarantine_on_expire_override
+                        .unwrap_or(lease.quarantine_on_expire || entry.policy.quarantine_on_expire)
                 {
                     should_quarantine = true;
                 }
@@ -2167,6 +2213,9 @@ impl<C: Clock> Engine<C> {
                         fence: lease.fence,
                         pgids: reap_targets,
                         requires_postcondition: false,
+                        pool: lease.pool.clone(),
+                        mode: lease.mode,
+                        meta: lease.meta.clone(),
                     });
                 }
                 self.events.push(AuditEvent {
@@ -3593,5 +3642,83 @@ mod tests {
             other => panic!("expected grant with rolled-back 600s max_ttl, got {other:?}"),
         };
         assert!(!lease.quarantine_on_expire);
+    }
+
+    #[test]
+    fn pool_grant_and_promotion_preserve_explicit_resource_quarantine_false_override() {
+        let clk = clock();
+        let mut engine = Engine::new(clk.clone());
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [resources.opt-out]
+            quarantine_on_expire = false
+
+            [resources.default-strict]
+
+            [pools.strict-pool]
+            members = ["opt-out", "default-strict"]
+            [pools.strict-pool.hooks]
+            postcondition = "true"
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg);
+
+        // Acquire opt-out via strict-pool: explicit quarantine_on_expire = false must win!
+        let mut r1 = req("strict-pool", "w1", LeaseMode::Exclusive);
+        r1.ttl_secs = 10;
+        let l1 = match engine.acquire_or_enqueue(r1).unwrap() {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(l1.resource, "opt-out");
+        assert!(
+            !l1.quarantine_on_expire,
+            "explicit resource quarantine_on_expire=false must not be overridden by pool postcondition"
+        );
+
+        // Acquire default-strict via strict-pool: no override -> conservative fail-closed true!
+        let mut r2 = req("strict-pool", "w2", LeaseMode::Exclusive);
+        r2.ttl_secs = 10;
+        let l2 = match engine.acquire_or_enqueue(r2).unwrap() {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(l2.resource, "default-strict");
+        assert!(l2.quarantine_on_expire);
+
+        // Enqueue w3 on strict-pool; advance past TTL -> opt-out does NOT quarantine and promotes w3,
+        // while default-strict DOES quarantine!
+        let mut r3 = req("strict-pool", "w3", LeaseMode::Exclusive);
+        r3.ttl_secs = 10;
+        assert!(matches!(
+            engine.acquire_or_enqueue(r3).unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+
+        clk.advance(Duration::seconds(11));
+        let (expired, promoted) = engine.expire_stale();
+        assert_eq!(expired.len(), 2);
+        assert!(
+            engine
+                .snapshot_for("opt-out")
+                .unwrap()
+                .dirty_reason
+                .is_none()
+        );
+        assert!(
+            engine
+                .snapshot_for("default-strict")
+                .unwrap()
+                .dirty_reason
+                .is_some()
+        );
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].resource, "opt-out");
+        assert_eq!(promoted[0].owner, "w3");
+        assert!(
+            !promoted[0].quarantine_on_expire,
+            "promoted pool lease on opt-out resource must also preserve quarantine_on_expire=false"
+        );
     }
 }

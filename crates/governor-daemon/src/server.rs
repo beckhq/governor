@@ -1,6 +1,6 @@
 use crate::DaemonError;
 use crate::auth::{CallerContext, ResolvedAuthToken, authorize_request, resolve_auth_tokens};
-use crate::hooks::{HookContext, HookEvent, run_hook};
+use crate::hooks::{HookContext, HookEvent, run_hook_cancellable};
 use crate::http::{HttpListenerBinding, bind_http_listener, serve_http};
 use crate::paths::{RuntimePaths, load_config, resolve_host_id};
 use crate::reaper::{reap_tracked_pgids_for_host, validate_pgid_attachment_for_transport};
@@ -100,6 +100,15 @@ impl GrantDelivery {
         })
     }
 
+    pub(crate) fn add_subscriber(&self) -> bool {
+        let mut st = self.state.lock().expect("delivery mutex poisoned");
+        if st.delivered > 0 {
+            return false;
+        }
+        st.pending = st.pending.saturating_add(1);
+        true
+    }
+
     pub(crate) fn mark_delivered(&self) {
         let mut st = self.state.lock().expect("delivery mutex poisoned");
         st.delivered = st.delivered.saturating_add(1);
@@ -112,6 +121,11 @@ impl GrantDelivery {
         let mut st = self.state.lock().expect("delivery mutex poisoned");
         st.pending = st.pending.saturating_sub(1);
         st.pending == 0 && st.delivered == 0
+    }
+
+    pub(crate) fn is_settled(&self) -> bool {
+        let st = self.state.lock().expect("delivery mutex poisoned");
+        st.pending == 0 || st.delivered > 0
     }
 }
 
@@ -144,6 +158,9 @@ pub(crate) struct DaemonShared {
     pub(crate) reload_gate: tokio::sync::RwLock<()>,
     resource_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     waiter_channels: Mutex<WaiterChannelMap>,
+    /// Shared per-`lease_id` grant delivery state across immediate responses, idempotent retries,
+    /// and promoted waiters so an unpolled stream only cancels when zero other subscribers delivered it.
+    lease_deliveries: Mutex<HashMap<String, Arc<GrantDelivery>>>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) event_tx: broadcast::Sender<AuditEvent>,
     pub(crate) conn_tracker: Arc<TaskTracker>,
@@ -295,6 +312,83 @@ impl DaemonShared {
         }
     }
 
+    /// Registers or joins shared grant delivery tracking for an immediate or idempotent retry grant.
+    ///
+    /// When `freshly_minted` is true, creates a new `GrantDelivery` tracked under `lease.lease_id`.
+    /// When `freshly_minted` is false (idempotent retry), joins any still-unsettled `GrantDelivery`
+    /// for that `lease_id` so delivering the retry prevents an earlier unpolled stream from
+    /// cancelling the lease on drop.
+    pub(crate) fn register_immediate_delivery(
+        &self,
+        lease: &Lease,
+        freshly_minted: bool,
+    ) -> Option<Arc<GrantDelivery>> {
+        let mut map = self
+            .lease_deliveries
+            .lock()
+            .expect("lease deliveries mutex poisoned");
+        if let Some(existing) = map.get(&lease.lease_id) {
+            if existing.add_subscriber() {
+                return Some(Arc::clone(existing));
+            }
+            map.remove(&lease.lease_id);
+            return None;
+        }
+        if freshly_minted {
+            let delivery = GrantDelivery::new(lease.clone(), 1);
+            map.insert(lease.lease_id.clone(), Arc::clone(&delivery));
+            Some(delivery)
+        } else {
+            None
+        }
+    }
+
+    /// Marks an unsettled lease as delivered by a non-streaming RPC (e.g., `/v1/rpc` idempotent retry).
+    pub(crate) fn mark_lease_delivered_externally(&self, lease_id: &str) {
+        let delivery = self
+            .lease_deliveries
+            .lock()
+            .expect("lease deliveries mutex poisoned")
+            .remove(lease_id);
+        if let Some(d) = delivery {
+            d.mark_delivered();
+        }
+    }
+
+    /// Marks a tracked subscriber as having delivered the grant and cleans up map state.
+    pub(crate) fn mark_delivery_delivered(&self, delivery: &Arc<GrantDelivery>) {
+        delivery.mark_delivered();
+        let mut map = self
+            .lease_deliveries
+            .lock()
+            .expect("lease deliveries mutex poisoned");
+        if map
+            .get(&delivery.lease.lease_id)
+            .is_some_and(|cur| Arc::ptr_eq(cur, delivery))
+        {
+            map.remove(&delivery.lease.lease_id);
+        }
+    }
+
+    /// Marks a tracked subscriber as failed; returns `true` iff ZERO subscribers delivered the
+    /// lease and ZERO other subscribers remain pending (so the lease must be cancelled).
+    pub(crate) fn mark_delivery_failed(&self, delivery: &Arc<GrantDelivery>) -> bool {
+        let should_cancel = delivery.mark_failed();
+        if delivery.is_settled() {
+            let mut map = self
+                .lease_deliveries
+                .lock()
+                .expect("lease deliveries mutex poisoned");
+            if map
+                .get(&delivery.lease.lease_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, delivery))
+            {
+                map.remove(&delivery.lease.lease_id);
+            }
+        }
+        should_cancel
+    }
+
     /// Notifies all registered blocking subscribers for `lease`'s waiter key (pool name when
     /// granted via pool, else direct resource name).
     /// Returns `true` iff there were blocking subscribers AND every single send failed.
@@ -315,12 +409,16 @@ impl DaemonShared {
             && !list.is_empty()
         {
             let delivery = GrantDelivery::new(lease.clone(), list.len());
+            self.lease_deliveries
+                .lock()
+                .expect("lease deliveries mutex poisoned")
+                .insert(lease.lease_id.clone(), Arc::clone(&delivery));
             let mut all_failed = false;
             for (_, tx) in list {
                 if tx
                     .send(WaitOutcome::Granted(Arc::clone(&delivery)))
                     .is_err()
-                    && delivery.mark_failed()
+                    && self.mark_delivery_failed(&delivery)
                 {
                     all_failed = true;
                 }
@@ -484,6 +582,7 @@ impl DaemonServer {
             reload_gate: tokio::sync::RwLock::new(()),
             resource_locks: Mutex::new(HashMap::new()),
             waiter_channels: Mutex::new(HashMap::new()),
+            lease_deliveries: Mutex::new(HashMap::new()),
             shutdown_tx,
             event_tx,
             conn_tracker: Arc::new(TaskTracker::new()),
@@ -705,13 +804,18 @@ async fn recover_pending_reaps(shared: Arc<DaemonShared>) {
         let _guards = shared.lock_for_target(&resource).await;
         reap_and_reconcile_locked(
             &shared,
-            &resource,
-            &pr.lease_id,
-            &pr.owner,
-            pr.fence,
-            &pr.pgids,
-            !pr.requires_postcondition,
-            false,
+            ReapContext {
+                resource: &resource,
+                lease_id: &pr.lease_id,
+                owner: &pr.owner,
+                fence: pr.fence,
+                pool: pr.pool.as_deref(),
+                mode: pr.mode,
+                meta: &pr.meta,
+                tracked: &pr.pgids,
+                clear_barrier: !pr.requires_postcondition,
+                allow_remote_clean_release: false,
+            },
         )
         .await;
         if pr.requires_postcondition {
@@ -728,12 +832,12 @@ async fn recover_pending_reaps(shared: Arc<DaemonShared>) {
             spawn_on_dirty_hook(
                 &shared,
                 &resource,
-                None,
+                pr.pool.clone(),
                 &pr.owner,
                 &pr.lease_id,
                 pr.fence,
-                LeaseMode::Exclusive,
-                BTreeMap::new(),
+                pr.mode,
+                pr.meta.clone(),
                 reason,
             );
         }
@@ -1038,7 +1142,12 @@ pub(crate) async fn dispatch_rpc(
                 wait_timeout_secs: None,
             };
             match begin_acquire_locked(shared, params, caller, false).await {
-                BeginAcquireResult::Immediate { response, .. } => response,
+                BeginAcquireResult::Immediate { response, .. } => {
+                    if let RpcResponse::Granted { lease } = &response {
+                        shared.mark_lease_delivered_externally(&lease.lease_id);
+                    }
+                    response
+                }
                 BeginAcquireResult::QueuedWaiting {
                     position, waiter, ..
                 } => RpcResponse::Queued { position, waiter },
@@ -1403,7 +1512,13 @@ pub(crate) async fn begin_acquire_locked(
                     };
                     let outcome = {
                         let _hook_guard = shared.hook_tracker.enter();
-                        run_hook(&pre_cmd, &ctx, timeout).await
+                        run_hook_cancellable(
+                            &pre_cmd,
+                            &ctx,
+                            timeout,
+                            Some(shared.shutdown_tx.subscribe()),
+                        )
+                        .await
                     };
                     if !outcome.success {
                         let dirty_reason = format!("precondition failed: {}", outcome.detail);
@@ -1520,7 +1635,13 @@ pub(crate) async fn begin_acquire_locked(
             };
             let outcome = {
                 let _hook_guard = shared.hook_tracker.enter();
-                run_hook(&pre_cmd, &ctx, timeout).await
+                run_hook_cancellable(
+                    &pre_cmd,
+                    &ctx,
+                    timeout,
+                    Some(shared.shutdown_tx.subscribe()),
+                )
+                .await
             };
             if !outcome.success {
                 let dirty_reason = format!("precondition failed: {}", outcome.detail);
@@ -1668,20 +1789,31 @@ where
             response,
             freshly_minted,
         } => {
+            let delivery = match &response {
+                RpcResponse::Granted { lease } => {
+                    shared.register_immediate_delivery(lease, freshly_minted)
+                }
+                _ => None,
+            };
             if let Err(err) = write_response(writer, &response, shutdown_rx).await {
-                if freshly_minted && let RpcResponse::Granted { lease } = response {
+                if let Some(d) = delivery
+                    && shared.mark_delivery_failed(&d)
+                {
                     let _reload_guard = shared.reload_gate.read().await;
-                    let _guards = shared.lock_for_target(&lease.resource).await;
+                    let _guards = shared.lock_for_target(&d.lease.resource).await;
                     cancel_undelivered_lease_without_promote_locked(
                         shared,
-                        &lease.resource,
-                        &lease.lease_id,
+                        &d.lease.resource,
+                        &d.lease.lease_id,
                         "client disconnected before immediate grant delivery",
                     )
                     .await;
-                    let _ = promote_and_notify_locked(shared, &lease.resource).await;
+                    let _ = promote_and_notify_locked(shared, &d.lease.resource).await;
                 }
                 return Err(err);
+            }
+            if let Some(d) = delivery {
+                shared.mark_delivery_delivered(&d);
             }
             return Ok(());
         }
@@ -1732,10 +1864,10 @@ where
                         shutdown_rx,
                     ).await {
                         Ok(()) => {
-                            delivery.mark_delivered();
+                            shared.mark_delivery_delivered(&delivery);
                         }
                         Err(err) => {
-                            if delivery.mark_failed() {
+                            if shared.mark_delivery_failed(&delivery) {
                                 let _reload_guard = shared.reload_gate.read().await;
                                 let _guards = shared.lock_for_target(&delivery.lease.resource).await;
                                 cancel_undelivered_lease_without_promote_locked(
@@ -1839,7 +1971,7 @@ pub(crate) async fn settle_abandoned_subscriber(
         }
         UnregisterOutcome::AlreadyDispatched => {
             if let Ok(WaitOutcome::Granted(delivery)) = wait_rx.try_recv()
-                && delivery.mark_failed()
+                && shared.mark_delivery_failed(&delivery)
             {
                 cancel_undelivered_lease_without_promote_locked(
                     shared,
@@ -1882,13 +2014,18 @@ pub(crate) async fn cancel_undelivered_lease_without_promote_locked(
         if !tracked.is_empty() {
             let _ = reap_and_reconcile_locked(
                 shared,
-                resource,
-                &removed.lease_id,
-                &removed.owner,
-                removed.fence,
-                &tracked,
-                true,
-                false,
+                ReapContext {
+                    resource,
+                    lease_id: &removed.lease_id,
+                    owner: &removed.owner,
+                    fence: removed.fence,
+                    pool: removed.pool.as_deref(),
+                    mode: removed.mode,
+                    meta: &removed.meta,
+                    tracked: &tracked,
+                    clear_barrier: true,
+                    allow_remote_clean_release: false,
+                },
             )
             .await;
         }
@@ -2104,13 +2241,18 @@ async fn handle_release(
 
         let reap_outcome = reap_and_reconcile_locked(
             shared,
-            resource,
-            &removed.lease_id,
-            &removed.owner,
-            removed.fence,
-            &reap_targets,
-            !requires_postcondition,
-            true,
+            ReapContext {
+                resource,
+                lease_id: &removed.lease_id,
+                owner: &removed.owner,
+                fence: removed.fence,
+                pool: removed.pool.as_deref(),
+                mode: removed.mode,
+                meta: &removed.meta,
+                tracked: &reap_targets,
+                clear_barrier: !requires_postcondition,
+                allow_remote_clean_release: true,
+            },
         )
         .await;
 
@@ -2141,7 +2283,13 @@ async fn handle_release(
             };
             let outcome = {
                 let _hook_guard = shared.hook_tracker.enter();
-                run_hook(&post_cmd, &ctx, timeout).await
+                run_hook_cancellable(
+                    &post_cmd,
+                    &ctx,
+                    timeout,
+                    Some(shared.shutdown_tx.subscribe()),
+                )
+                .await
             };
             if !outcome.success {
                 {
@@ -2248,7 +2396,13 @@ async fn handle_release(
         };
         let outcome = {
             let _hook_guard = shared.hook_tracker.enter();
-            run_hook(&post_cmd, &ctx, timeout).await
+            run_hook_cancellable(
+                &post_cmd,
+                &ctx,
+                timeout,
+                Some(shared.shutdown_tx.subscribe()),
+            )
+            .await
         };
         if !outcome.success {
             {
@@ -2311,6 +2465,19 @@ struct ReapBatchOutcome {
     failure_reason: Option<String>,
 }
 
+struct ReapContext<'a> {
+    resource: &'a str,
+    lease_id: &'a str,
+    owner: &'a str,
+    fence: FenceToken,
+    pool: Option<&'a str>,
+    mode: LeaseMode,
+    meta: &'a BTreeMap<String, String>,
+    tracked: &'a [TrackedPgid],
+    clear_barrier: bool,
+    allow_remote_clean_release: bool,
+}
+
 /// Reaps tracked PGIDs under canonical locks and reconciles the persisted `PendingReap` entry.
 ///
 /// Remote-host PGIDs are NEVER signalled locally. On cooperative clean `release`
@@ -2319,22 +2486,15 @@ struct ReapBatchOutcome {
 /// cancellation, or crash recovery (`allow_remote_clean_release = false`), un-reapable remote
 /// PGIDs fail closed and quarantine the resource as `Dirty` so a still-running remote job can
 /// never overlap with the next promoted lease.
-#[allow(clippy::too_many_arguments)]
 async fn reap_and_reconcile_locked(
     shared: &Arc<DaemonShared>,
-    resource: &str,
-    lease_id: &str,
-    owner: &str,
-    fence: FenceToken,
-    tracked: &[TrackedPgid],
-    clear_barrier: bool,
-    allow_remote_clean_release: bool,
+    ctx: ReapContext<'_>,
 ) -> ReapBatchOutcome {
-    if tracked.is_empty() {
-        if clear_barrier {
+    if ctx.tracked.is_empty() {
+        if ctx.clear_barrier {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
             let prev_snapshot = engine.snapshot_state();
-            engine.complete_reap(resource, lease_id);
+            engine.complete_reap(ctx.resource, ctx.lease_id);
             let _ = shared.commit_locked(&mut engine, prev_snapshot, None);
         }
         return ReapBatchOutcome {
@@ -2342,15 +2502,19 @@ async fn reap_and_reconcile_locked(
             failure_reason: None,
         };
     }
-    let grace = Duration::from_secs(shared.config_snapshot().effective_reap_grace_secs(resource));
-    let results = reap_tracked_pgids_for_host(tracked, grace, Some(&shared.host_id)).await;
+    let grace = Duration::from_secs(
+        shared
+            .config_snapshot()
+            .effective_reap_grace_secs(ctx.resource),
+    );
+    let results = reap_tracked_pgids_for_host(ctx.tracked, grace, Some(&shared.host_id)).await;
 
     let mut reaped_pgids = Vec::new();
     let mut still_alive_pgids = Vec::new();
     let mut unverifiable_pgids = Vec::new();
     let mut unsafe_pgids = Vec::new();
     let mut remote_hosts = Vec::new();
-    for (t, r) in tracked.iter().zip(results) {
+    for (t, r) in ctx.tracked.iter().zip(results) {
         if r.skipped_remote_host {
             let host_label = t.host_id.clone().unwrap_or_else(|| "remote".to_string());
             if !remote_hosts.contains(&host_label) {
@@ -2379,7 +2543,7 @@ async fn reap_and_reconcile_locked(
         ))
     } else if !unsafe_pgids.is_empty() {
         Some(format!("unsafe target PGIDs rejected: {unsafe_pgids:?}"))
-    } else if !allow_remote_clean_release && !remote_hosts.is_empty() {
+    } else if !ctx.allow_remote_clean_release && !remote_hosts.is_empty() {
         Some(format!(
             "remote PGIDs on host(s) {remote_hosts:?} cannot be reaped locally after forced expiry/cancellation; verify remote process exited and run clear-dirty"
         ))
@@ -2391,20 +2555,20 @@ async fn reap_and_reconcile_locked(
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
         let prev_snapshot = engine.snapshot_state();
         if let Some(reason) = &failure_reason {
-            engine.fail_reap_quarantine(resource, lease_id, reason.clone());
+            engine.fail_reap_quarantine(ctx.resource, ctx.lease_id, reason.clone());
         } else {
-            if clear_barrier {
-                engine.complete_reap(resource, lease_id);
+            if ctx.clear_barrier {
+                engine.complete_reap(ctx.resource, ctx.lease_id);
             } else {
-                engine.clear_pending_reap_pgids(resource, lease_id);
+                engine.clear_pending_reap_pgids(ctx.resource, ctx.lease_id);
             }
             if !reaped_pgids.is_empty() {
                 engine.record_event(
-                    resource,
+                    ctx.resource,
                     AuditEventKind::Reaped,
-                    Some(owner.to_string()),
-                    Some(lease_id.to_string()),
-                    Some(fence),
+                    Some(ctx.owner.to_string()),
+                    Some(ctx.lease_id.to_string()),
+                    Some(ctx.fence),
                     Some(format!("pgids={reaped_pgids:?}")),
                 );
             }
@@ -2415,13 +2579,13 @@ async fn reap_and_reconcile_locked(
     if let Some(reason) = &failure_reason {
         spawn_on_dirty_hook(
             shared,
-            resource,
-            None,
-            owner,
-            lease_id,
-            fence,
-            LeaseMode::Exclusive,
-            BTreeMap::new(),
+            ctx.resource,
+            ctx.pool.map(str::to_string),
+            ctx.owner,
+            ctx.lease_id,
+            ctx.fence,
+            ctx.mode,
+            ctx.meta.clone(),
             reason.clone(),
         );
     }
@@ -2594,13 +2758,18 @@ async fn handle_cancel_lease(
             let tracked = collect_tracked_pgids(&removed);
             let reap_outcome = reap_and_reconcile_locked(
                 shared,
-                &actual_resource,
-                &removed.lease_id,
-                &removed.owner,
-                removed.fence,
-                &tracked,
-                true,
-                false,
+                ReapContext {
+                    resource: &actual_resource,
+                    lease_id: &removed.lease_id,
+                    owner: &removed.owner,
+                    fence: removed.fence,
+                    pool: removed.pool.as_deref(),
+                    mode: removed.mode,
+                    meta: &removed.meta,
+                    tracked: &tracked,
+                    clear_barrier: true,
+                    allow_remote_clean_release: false,
+                },
             )
             .await;
 
@@ -2803,7 +2972,8 @@ pub(crate) async fn promote_and_notify_locked(
             };
             let outcome = {
                 let _hook_guard = shared.hook_tracker.enter();
-                run_hook(&cmd, &ctx, timeout).await
+                run_hook_cancellable(&cmd, &ctx, timeout, Some(shared.shutdown_tx.subscribe()))
+                    .await
             };
             if !outcome.success {
                 let dirty_reason =
@@ -2928,9 +3098,10 @@ fn spawn_lifecycle_hook(
 ) {
     let hook_shared = Arc::clone(shared);
     let guard = shared.hook_tracker.enter();
+    let shutdown_rx = shared.shutdown_tx.subscribe();
     tokio::spawn(async move {
         let _guard = guard;
-        let outcome = run_hook(&cmd, &ctx, timeout).await;
+        let outcome = run_hook_cancellable(&cmd, &ctx, timeout, Some(shutdown_rx)).await;
         if !outcome.success {
             let mut engine = hook_shared.engine.lock().expect("engine mutex poisoned");
             engine.record_event(
@@ -3146,13 +3317,18 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
             did_reap = true;
             let _ = reap_and_reconcile_locked(
                 &shared,
-                &resource,
-                &pr.lease_id,
-                &pr.owner,
-                pr.fence,
-                &pr.pgids,
-                !pr.requires_postcondition,
-                false,
+                ReapContext {
+                    resource: &resource,
+                    lease_id: &pr.lease_id,
+                    owner: &pr.owner,
+                    fence: pr.fence,
+                    pool: pr.pool.as_deref(),
+                    mode: pr.mode,
+                    meta: &pr.meta,
+                    tracked: &pr.pgids,
+                    clear_barrier: !pr.requires_postcondition,
+                    allow_remote_clean_release: false,
+                },
             )
             .await;
             if pr.requires_postcondition {
@@ -3167,12 +3343,12 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
                 spawn_on_dirty_hook(
                     &shared,
                     &resource,
-                    None,
+                    pr.pool.clone(),
                     &pr.owner,
                     &pr.lease_id,
                     pr.fence,
-                    LeaseMode::Exclusive,
-                    BTreeMap::new(),
+                    pr.mode,
+                    pr.meta.clone(),
                     reason,
                 );
             }
@@ -3236,7 +3412,13 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
             };
             let outcome = {
                 let _hook_guard = shared.hook_tracker.enter();
-                run_hook(&check_cmd, &ctx, timeout).await
+                run_hook_cancellable(
+                    &check_cmd,
+                    &ctx,
+                    timeout,
+                    Some(shared.shutdown_tx.subscribe()),
+                )
+                .await
             };
             if outcome.success {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");

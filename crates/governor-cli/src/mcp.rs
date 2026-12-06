@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -95,7 +95,20 @@ fn parse_jsonrpc_envelope(raw: &str) -> Result<ParsedJsonRpcRequest, Value> {
         }));
     };
 
-    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v @ (Value::Object(_) | Value::Array(_))) => v.clone(),
+        Some(_) => {
+            return Err(json!({
+                "jsonrpc": "2.0",
+                "id": resp_id,
+                "error": {
+                    "code": -32602,
+                    "message": "invalid params: `params` must be a JSON object or array"
+                }
+            }));
+        }
+    };
 
     Ok(ParsedJsonRpcRequest {
         id: valid_id,
@@ -144,13 +157,24 @@ pub async fn run_mcp_stdio(client: DaemonClient) -> ExitCode {
 pub async fn serve_mcp_io<R, W>(
     client: DaemonClient,
     mut reader: R,
-    writer: W,
+    mut writer: W,
 ) -> Result<(), std::io::Error>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let writer = Arc::new(AsyncMutex::new(writer));
+    // Route all completed JSON-RPC messages through a single dedicated writer task so
+    // per-request cancellation (`notifications/cancelled`) can NEVER abort a `write_all` + `flush`
+    // mid-line and corrupt stdout.
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+    let writer_task = tokio::spawn(async move {
+        while let Some(serialized) = out_rx.recv().await {
+            writer.write_all(serialized.as_bytes()).await?;
+            writer.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
     let inflight: Arc<StdMutex<HashMap<String, tokio::task::AbortHandle>>> =
         Arc::new(StdMutex::new(HashMap::new()));
     let active_count = Arc::new(AtomicUsize::new(0));
@@ -158,9 +182,16 @@ where
     let tool_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_MCP_TOOLS));
 
     let mut line = String::new();
+    let mut read_err: Option<std::io::Error> = None;
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = match reader.read_line(&mut line).await {
+            Ok(n) => n,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
+        };
         if n == 0 {
             break;
         }
@@ -172,8 +203,9 @@ where
         let req = match parse_jsonrpc_envelope(trimmed) {
             Ok(r) => r,
             Err(err_resp) => {
-                let mut w = writer.lock().await;
-                write_json_line(&mut *w, &err_resp).await?;
+                if send_json_line(&out_tx, &err_resp).await.is_err() {
+                    break;
+                }
                 continue;
             }
         };
@@ -217,8 +249,9 @@ where
                         }
                     }
                 });
-                let mut w = writer.lock().await;
-                write_json_line(&mut *w, &response).await?;
+                if send_json_line(&out_tx, &response).await.is_err() {
+                    break;
+                }
             }
             "ping" => {
                 let response = json!({
@@ -226,8 +259,9 @@ where
                     "id": id,
                     "result": {}
                 });
-                let mut w = writer.lock().await;
-                write_json_line(&mut *w, &response).await?;
+                if send_json_line(&out_tx, &response).await.is_err() {
+                    break;
+                }
             }
             "tools/list" => {
                 let response = json!({
@@ -237,8 +271,9 @@ where
                         "tools": tool_definitions()
                     }
                 });
-                let mut w = writer.lock().await;
-                write_json_line(&mut *w, &response).await?;
+                if send_json_line(&out_tx, &response).await.is_err() {
+                    break;
+                }
             }
             "tools/call" => {
                 let Ok(permit) = Arc::clone(&tool_sem).try_acquire_owned() else {
@@ -250,8 +285,9 @@ where
                             "message": format!("too many concurrent MCP tool calls (max {MAX_INFLIGHT_MCP_TOOLS})")
                         }
                     });
-                    let mut w = writer.lock().await;
-                    write_json_line(&mut *w, &busy_resp).await?;
+                    if send_json_line(&out_tx, &busy_resp).await.is_err() {
+                        break;
+                    }
                     continue;
                 };
 
@@ -269,7 +305,7 @@ where
 
                 let key = id_map_key(&id);
                 let task_client = client.clone();
-                let task_writer = Arc::clone(&writer);
+                let task_tx = out_tx.clone();
                 let task_inflight = Arc::clone(&inflight);
                 let task_active = Arc::clone(&active_count);
                 let task_notify = Arc::clone(&idle_notify);
@@ -309,8 +345,7 @@ where
                         }),
                     };
 
-                    let mut w = task_writer.lock().await;
-                    let _ = write_json_line(&mut *w, &response).await;
+                    let _ = send_json_line(&task_tx, &response).await;
                 });
 
                 if let Ok(mut map) = inflight.lock() {
@@ -326,14 +361,15 @@ where
                         "message": format!("method not found: {other}")
                     }
                 });
-                let mut w = writer.lock().await;
-                write_json_line(&mut *w, &response).await?;
+                if send_json_line(&out_tx, &response).await.is_err() {
+                    break;
+                }
             }
         }
     }
 
     // Abort and drain all in-flight tool calls on stdin EOF so abandoned blocking acquires
-    // immediately close their daemon streams and cancel queued waiters.
+    // immediately close their daemon streams and cancel queued waiters, then flush stdout cleanly.
     if let Ok(mut map) = inflight.lock() {
         for (_, handle) in map.drain() {
             handle.abort();
@@ -346,18 +382,24 @@ where
         }
         notified.await;
     }
-    Ok(())
+    drop(out_tx);
+    let writer_res = writer_task
+        .await
+        .map_err(|e| std::io::Error::other(format!("MCP writer task join error: {e}")))?;
+
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    writer_res
 }
 
-async fn write_json_line<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    value: &Value,
-) -> Result<(), std::io::Error> {
+async fn send_json_line(tx: &mpsc::Sender<String>, value: &Value) -> Result<(), std::io::Error> {
     let mut out = serde_json::to_string(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     out.push('\n');
-    writer.write_all(out.as_bytes()).await?;
-    writer.flush().await
+    tx.send(out)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "MCP stdout closed"))
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, (i32, String)> {
@@ -1168,6 +1210,16 @@ mod tests {
         )
         .await;
         assert_eq!(bad_id["error"]["code"], -32600);
+
+        // Scalar params (number, string, boolean) -> -32602 Invalid Params
+        for bad_params_msg in [
+            r#"{"jsonrpc":"2.0","id":10,"method":"ping","params":42}"#,
+            r#"{"jsonrpc":"2.0","id":11,"method":"ping","params":"oops"}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":"ping","params":true}"#,
+        ] {
+            let resp = raw_rpc(&mut client_w, &mut reader, bad_params_msg).await;
+            assert_eq!(resp["error"]["code"], -32602);
+        }
 
         // Supported version 2024-11-05 is echoed back
         let init_old = raw_rpc(

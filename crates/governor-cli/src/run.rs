@@ -98,7 +98,6 @@ pub async fn execute_run(
             })
             .await
     };
-    let acq_received_at = tokio::time::Instant::now();
 
     let lease = match acquire_resp {
         Ok(RpcResponse::Granted { lease }) => lease,
@@ -172,12 +171,77 @@ pub async fn execute_run(
         Duration::from_millis((granted_ttl_secs * 1000 / 3).max(250))
     };
     let grace = Duration::from_secs(config.effective_reap_grace_secs(&lease.resource));
-    let grant_anchor = if saw_queued.load(Ordering::Relaxed) {
-        acq_received_at
+    // For delayed queued grants, the hub minted the lease at an unknown earlier instant before
+    // SSE/UDS delivery completed. Renew BEFORE spawning the child so we anchor a strictly
+    // conservative local monotonic deadline (`renew_sent_at + renewed_dur`) and fail closed
+    // immediately if the lease was already lost or expired in transit.
+    let initial_deadline = if saw_queued.load(Ordering::Relaxed) {
+        let renew_sent_at = tokio::time::Instant::now();
+        let renew_req = RpcRequest::Renew {
+            resource: lease.resource.clone(),
+            lease_id: lease.lease_id.clone(),
+            ttl_secs: Some(granted_ttl_secs),
+        };
+        match client.request(&renew_req).await {
+            Ok(RpcResponse::Renewed { lease: renewed }) => {
+                let renewed_dur = renewed
+                    .last_activity_at
+                    .and_then(|t| (renewed.expires_at - t).to_std().ok())
+                    .unwrap_or(granted_duration);
+                renew_sent_at + renewed_dur
+            }
+            Ok(RpcResponse::Error { message, .. }) => {
+                let _ = client
+                    .request(&RpcRequest::CancelLease {
+                        resource: lease.resource.clone(),
+                        lease_id: Some(lease.lease_id.clone()),
+                        owner: None,
+                        reason: Some(format!("pre-spawn renewal rejected: {message}")),
+                    })
+                    .await;
+                emit_error(
+                    opts.json,
+                    "lease_lost",
+                    &format!("pre-spawn renewal after queued grant rejected: {message}"),
+                );
+                return ExitCode::from(1);
+            }
+            Ok(other) => {
+                let _ = client
+                    .request(&RpcRequest::CancelLease {
+                        resource: lease.resource.clone(),
+                        lease_id: Some(lease.lease_id.clone()),
+                        owner: None,
+                        reason: Some("unexpected pre-spawn renewal response".into()),
+                    })
+                    .await;
+                emit_error(
+                    opts.json,
+                    "lease_lost",
+                    &format!("unexpected pre-spawn renewal response: {other:?}"),
+                );
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                let _ = client
+                    .request(&RpcRequest::CancelLease {
+                        resource: lease.resource.clone(),
+                        lease_id: Some(lease.lease_id.clone()),
+                        owner: None,
+                        reason: Some(format!("pre-spawn renewal failed: {err}")),
+                    })
+                    .await;
+                emit_error(
+                    opts.json,
+                    "lease_lost",
+                    &format!("pre-spawn renewal after queued grant failed: {err}"),
+                );
+                return ExitCode::from(1);
+            }
+        }
     } else {
-        acq_sent_at
+        acq_sent_at + granted_duration
     };
-    let initial_deadline = grant_anchor + granted_duration;
 
     // Fail closed immediately if the lease already reached its monotonic deadline before spawning.
     if tokio::time::Instant::now() >= initial_deadline {

@@ -1943,4 +1943,83 @@ mod tests {
         work_task.await.unwrap();
         daemon.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn remote_quarantine_propagates_pool_mode_and_metadata_to_on_dirty_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let dirty_log = dir.path().join("remote-dirty.log");
+        let worker_tok = generate_token().unwrap();
+        let cfg = GovernorConfig::from_toml_str(&format!(
+            r#"
+            [daemon]
+            host_id = "hub-local"
+
+            [daemon.http]
+            listen = "127.0.0.1:0"
+
+            [[auth.tokens]]
+            id = "worker-1"
+            role = "worker"
+            token = "{}"
+
+            [resources.sim-0]
+
+            [pools.sims]
+            members = ["sim-0"]
+            [pools.sims.hooks]
+            on_dirty = "printf '%s|%s|%s' \"$GOVERNOR_POOL\" \"$GOVERNOR_MODE\" \"$GOVERNOR_META_JOB_ID\" > '{}'"
+            "#,
+            worker_tok.expose(),
+            dirty_log.display(),
+        ))
+        .unwrap();
+
+        let clk = Arc::new(governor_core::FakeClock::new(chrono::Utc::now()));
+        let daemon = DaemonServer::start_background_with_clock(
+            cfg,
+            None,
+            paths,
+            Arc::clone(&clk) as Arc<dyn governor_core::Clock>,
+        )
+        .await
+        .unwrap();
+        let base_url = format!("http://{}", daemon.http_addr.unwrap());
+        let c_w = DaemonClient::new_http(&base_url, Some(worker_tok)).unwrap();
+
+        let mut req = base_acquire("sims", "w1", LeaseMode::Shared);
+        if let RpcRequest::Acquire { ttl_secs, meta, .. } = &mut req {
+            *ttl_secs = Some(10);
+            meta.insert("job-id".into(), "build-99".into());
+        }
+        let lease = match c_w.request(&req).await.unwrap() {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert_eq!(lease.pool.as_deref(), Some("sims"));
+
+        assert!(matches!(
+            c_w.request(&RpcRequest::AttachPgid {
+                resource: lease.resource.clone(),
+                lease_id: lease.lease_id.clone(),
+                pgid: 77777,
+                boot_time_secs: None,
+                start_time_us: None,
+                host_id: Some("remote-worker-1".into()),
+            })
+            .await
+            .unwrap(),
+            RpcResponse::PgidAttached { pgid: 77777, .. }
+        ));
+
+        // Expire the lease -> PendingReap carries pool/mode/meta -> remote quarantine fires pool's on_dirty!
+        clk.advance(chrono::Duration::seconds(11));
+        daemon.trigger_sweep_now().await;
+        daemon.wait_hooks_idle().await;
+
+        let captured = fs::read_to_string(&dirty_log).expect("pool on_dirty hook should have run");
+        assert_eq!(captured, "sims|shared|build-99");
+
+        daemon.shutdown().await.unwrap();
+    }
 }

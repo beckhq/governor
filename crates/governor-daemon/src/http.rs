@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
-use governor_core::{CallerRole, GovernorConfig, Lease, RpcRequest, RpcResponse};
+use governor_core::{CallerRole, GovernorConfig, RpcRequest, RpcResponse};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -321,21 +321,18 @@ pub(crate) async fn serve_http(
                 let Ok((stream, _peer)) = accept_res else {
                     continue;
                 };
-                let app_clone = app.clone();
-                let guard = shared.conn_tracker.enter();
-                let mut conn_shutdown = shutdown_rx.clone();
-
                 if let Some(acceptor) = binding.tls_acceptor.clone() {
-                    let sem = Arc::clone(&handshake_sem);
+                    // Enforce TLS handshake admission BEFORE spawning so unauthenticated floods
+                    // cannot accumulate unbounded tasks or FDs waiting on handshake permits.
+                    let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let app_clone = app.clone();
+                    let guard = shared.conn_tracker.enter();
+                    let mut conn_shutdown = shutdown_rx.clone();
                     tokio::spawn(async move {
                         let _guard = guard;
-                        let permit = tokio::select! {
-                            res = sem.acquire_owned() => match res {
-                                Ok(p) => p,
-                                Err(_) => return,
-                            },
-                            _ = wait_shutdown(&mut conn_shutdown) => return,
-                        };
                         let tls_stream = tokio::select! {
                             res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => {
                                 match res {
@@ -363,6 +360,9 @@ pub(crate) async fn serve_http(
                         }
                     });
                 } else {
+                    let app_clone = app.clone();
+                    let guard = shared.conn_tracker.enter();
+                    let mut conn_shutdown = shutdown_rx.clone();
                     tokio::spawn(async move {
                         let _guard = guard;
                         let io = TokioIo::new(stream);
@@ -569,14 +569,15 @@ enum AcquireSseItem {
     },
 }
 
-/// SSE response stream that marks a promoted or freshly-minted immediate lease as delivered ONLY
-/// when Hyper actually polls the `granted` event out of the stream. If the HTTP connection drops
-/// before the terminal `granted` event is yielded, `Drop` spawns a mutation-tracked cleanup task
-/// to cancel the undelivered lease and promote the next waiter.
+/// SSE response stream that marks a promoted or immediate/idempotent lease as delivered ONLY
+/// when Hyper actually polls the `granted` event out of the stream. Delivery state is shared per
+/// `lease_id` across immediate streams, concurrent idempotent retries, and queued waiters so
+/// dropping an unpolled stream cancels the lease ONLY when zero subscribers delivered it and
+/// zero other subscribers remain pending.
 struct AcquireSseStream {
     rx: mpsc::Receiver<AcquireSseItem>,
     shared: Arc<DaemonShared>,
-    pending_immediate_lease: Option<Lease>,
+    pending_immediate_delivery: Option<Arc<GrantDelivery>>,
 }
 
 impl Stream for AcquireSseStream {
@@ -586,11 +587,13 @@ impl Stream for AcquireSseStream {
         match self.rx.poll_recv(cx) {
             Poll::Ready(Some(AcquireSseItem::Event(ev))) => Poll::Ready(Some(Ok(ev))),
             Poll::Ready(Some(AcquireSseItem::ImmediateGranted { event })) => {
-                self.pending_immediate_lease = None;
+                if let Some(delivery) = self.pending_immediate_delivery.take() {
+                    self.shared.mark_delivery_delivered(&delivery);
+                }
                 Poll::Ready(Some(Ok(event)))
             }
             Poll::Ready(Some(AcquireSseItem::QueuedGranted { event, delivery })) => {
-                delivery.mark_delivered();
+                self.shared.mark_delivery_delivered(&delivery);
                 Poll::Ready(Some(Ok(event)))
             }
             Poll::Ready(None) => Poll::Ready(None),
@@ -602,16 +605,21 @@ impl Stream for AcquireSseStream {
 impl Drop for AcquireSseStream {
     fn drop(&mut self) {
         self.rx.close();
-        let mut undelivered_queued: Vec<Arc<GrantDelivery>> = Vec::new();
+        let mut undelivered: Vec<(Arc<GrantDelivery>, &'static str)> = Vec::new();
         while let Ok(item) = self.rx.try_recv() {
             if let AcquireSseItem::QueuedGranted { delivery, .. } = item {
-                undelivered_queued.push(delivery);
+                undelivered.push((delivery, "SSE stream dropped before queued grant delivery"));
             }
         }
-        let undelivered_immediate = self.pending_immediate_lease.take();
+        if let Some(delivery) = self.pending_immediate_delivery.take() {
+            undelivered.push((
+                delivery,
+                "SSE stream dropped before immediate grant delivery",
+            ));
+        }
 
-        for delivery in undelivered_queued {
-            if delivery.mark_failed() {
+        for (delivery, reason) in undelivered {
+            if self.shared.mark_delivery_failed(&delivery) {
                 let shared = Arc::clone(&self.shared);
                 let guard = shared.mutation_tracker.enter();
                 tokio::spawn(async move {
@@ -622,30 +630,12 @@ impl Drop for AcquireSseStream {
                         &shared,
                         &delivery.lease.resource,
                         &delivery.lease.lease_id,
-                        "SSE stream dropped before queued grant delivery",
+                        reason,
                     )
                     .await;
                     let _ = promote_and_notify_locked(&shared, &delivery.lease.resource).await;
                 });
             }
-        }
-
-        if let Some(lease) = undelivered_immediate {
-            let shared = Arc::clone(&self.shared);
-            let guard = shared.mutation_tracker.enter();
-            tokio::spawn(async move {
-                let _guard = guard;
-                let _reload_guard = shared.reload_gate.read().await;
-                let _guards = shared.lock_for_target(&lease.resource).await;
-                cancel_undelivered_lease_without_promote_locked(
-                    &shared,
-                    &lease.resource,
-                    &lease.lease_id,
-                    "SSE stream dropped before immediate grant delivery",
-                )
-                .await;
-                let _ = promote_and_notify_locked(&shared, &lease.resource).await;
-            });
         }
     }
 }
@@ -722,7 +712,7 @@ async fn handle_acquire_stream(
 
     let begin = begin_acquire_locked(&shared, params, &caller, true).await;
     let (tx, rx) = mpsc::channel::<AcquireSseItem>(4);
-    let mut pending_immediate_lease: Option<Lease> = None;
+    let mut pending_immediate_delivery: Option<Arc<GrantDelivery>> = None;
 
     match begin {
         BeginAcquireResult::Immediate {
@@ -739,8 +729,9 @@ async fn handle_acquire_stream(
             let data = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
             let event = Event::default().event(event_name).data(data);
             if is_granted {
-                if freshly_minted && let RpcResponse::Granted { lease } = response {
-                    pending_immediate_lease = Some(lease);
+                if let RpcResponse::Granted { lease } = &response {
+                    pending_immediate_delivery =
+                        shared.register_immediate_delivery(lease, freshly_minted);
                 }
                 let _ = tx.try_send(AcquireSseItem::ImmediateGranted { event });
             } else {
@@ -787,7 +778,7 @@ async fn handle_acquire_stream(
                                     delivery: Arc::clone(&delivery),
                                 };
                                 if !send_sse_bounded(&tx, item, &mut shutdown_rx).await
-                                    && delivery.mark_failed()
+                                    && task_shared.mark_delivery_failed(&delivery)
                                 {
                                     let _reload_guard = task_shared.reload_gate.read().await;
                                     let _guards = task_shared.lock_for_target(&delivery.lease.resource).await;
@@ -882,7 +873,7 @@ async fn handle_acquire_stream(
     let stream = AcquireSseStream {
         rx,
         shared,
-        pending_immediate_lease,
+        pending_immediate_delivery,
     };
     Sse::new(stream)
         .keep_alive(
@@ -1007,6 +998,72 @@ mod tests {
         assert!(
             snap.active_leases.is_empty(),
             "undelivered immediate SSE lease must be cancelled when stream drops before yielding"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_drop_of_original_stream_does_not_cancel_lease_delivered_to_idempotent_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("state").join("sse-retry.sock");
+        let paths = resolve_runtime_paths(Some(&sock), &GovernorConfig::default());
+        let server = DaemonServer::bind(GovernorConfig::default(), paths)
+            .await
+            .unwrap();
+        let shared = server.shared_for_test();
+        let app = build_router(Arc::clone(&shared));
+
+        let acq = RpcRequest::Acquire {
+            resource: "sse-retry-res".into(),
+            owner: "retrying-client".into(),
+            mode: LeaseMode::Exclusive,
+            priority: 0,
+            ttl_secs: Some(300),
+            max_shared_readers: None,
+            command: None,
+            invocation_id: Some("inv-1".into()),
+            try_only: false,
+            meta: BTreeMap::new(),
+            wait: true,
+            wait_timeout_secs: Some(5),
+        };
+        let make_req = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/acquire/stream")
+                .header("host", "127.0.0.1:7331")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&acq).unwrap()))
+                .unwrap()
+        };
+
+        // 1. Original SSE request mints lease, stays unpolled.
+        let resp1 = app.clone().oneshot(make_req()).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+
+        // 2. Concurrent idempotent retry receives the SAME lease and consumes its SSE body!
+        let resp2 = app.clone().oneshot(make_req()).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp2.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("event: granted"),
+            "expected granted SSE: {text}"
+        );
+
+        // 3. Now original unpolled stream drops: MUST NOT cancel the already-delivered lease!
+        drop(resp1);
+        shared.mutation_tracker.wait_idle().await;
+
+        let engine = shared.engine.lock().expect("engine mutex poisoned");
+        let snap = engine
+            .snapshot_for("sse-retry-res")
+            .expect("resource exists");
+        assert_eq!(
+            snap.active_leases.len(),
+            1,
+            "lease delivered to idempotent retry must stay active when original stream drops"
         );
     }
 }

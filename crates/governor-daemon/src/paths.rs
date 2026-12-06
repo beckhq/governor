@@ -271,5 +271,28 @@ bad_field = [1, 2
             rendered.contains("line "),
             "TOML error should still report line/col location: {rendered}"
         );
+
+        // Unquoted numeric token value must also never leak via toml type-mismatch error message.
+        let cfg_num_path = dir.path().join("governor-num.toml");
+        fs::write(
+            &cfg_num_path,
+            r#"
+[[auth.tokens]]
+id = "ci"
+role = "worker"
+token = 123456789123456789
+"#,
+        )
+        .unwrap();
+        let num_err = load_config(Some(&cfg_num_path)).unwrap_err().to_string();
+        let num_json = serde_json::json!({ "message": num_err }).to_string();
+        assert!(
+            !num_err.contains("123456789123456789"),
+            "TOML type error leaked unquoted numeric token: {num_err}"
+        );
+        assert!(
+            !num_json.contains("123456789123456789"),
+            "JSON error leaked unquoted numeric token: {num_json}"
+        );
     }
 }

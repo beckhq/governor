@@ -311,11 +311,32 @@ fn default_hook_timeout_secs() -> u64 {
     120
 }
 
-/// Formats a TOML parse error with 1-based line/column and parser message only,
-/// stripping raw source snippets so inline secret values (such as `auth.tokens[].token`)
-/// are never leaked into logs, CLI output, or RPC error responses.
+/// Formats a TOML parse error with 1-based line/column and a sanitized error category only,
+/// never echoing raw source snippets or parser fragments (which can contain unquoted secret
+/// values such as `token = 123456789123456789`).
 pub fn sanitize_toml_error(raw: &str, err: &toml::de::Error) -> String {
-    let msg = err.message();
+    let raw_msg = err.message().to_ascii_lowercase();
+    let category = if raw_msg.starts_with("invalid type:") {
+        "invalid value type for configuration field"
+    } else if raw_msg.starts_with("unknown field") {
+        "unknown configuration field"
+    } else if raw_msg.starts_with("missing field") {
+        "missing required configuration field"
+    } else if raw_msg.starts_with("duplicate key") {
+        "duplicate configuration key"
+    } else if raw_msg.contains("unknown variant") {
+        "invalid enum variant for configuration field"
+    } else if raw_msg.contains("invalid value") {
+        "invalid configuration value"
+    } else if raw_msg.contains("unterminated")
+        || raw_msg.contains("expected")
+        || raw_msg.contains("invalid")
+    {
+        "TOML syntax error"
+    } else {
+        "malformed TOML configuration"
+    };
+
     if let Some(span) = err.span() {
         let offset = span.start.min(raw.len());
         let prefix = &raw[..offset];
@@ -324,9 +345,9 @@ pub fn sanitize_toml_error(raw: &str, err: &toml::de::Error) -> String {
             .rsplit_once('\n')
             .map_or(prefix.chars().count(), |(_, tail)| tail.chars().count())
             + 1;
-        format!("line {line}, col {col}: {msg}")
+        format!("line {line}, col {col}: {category}")
     } else {
-        msg.to_string()
+        category.to_string()
     }
 }
 
@@ -777,5 +798,28 @@ mod tests {
         )
         .unwrap();
         assert!(bad_empty.validate().is_err());
+    }
+
+    #[test]
+    fn sanitize_toml_error_never_echoes_unquoted_numeric_token_values() {
+        let raw = r#"
+[[auth.tokens]]
+id = "ci"
+role = "worker"
+token = 123456789123456789
+"#;
+        let err = GovernorConfig::from_toml_str(raw).unwrap_err();
+        let sanitized = sanitize_toml_error(raw, &err);
+        let json_out = serde_json::json!({ "error": sanitized }).to_string();
+        assert!(
+            !sanitized.contains("123456789123456789"),
+            "sanitized error leaked numeric token value: {sanitized}"
+        );
+        assert!(
+            !json_out.contains("123456789123456789"),
+            "JSON error leaked numeric token value: {json_out}"
+        );
+        assert!(sanitized.contains("line 5"));
+        assert!(sanitized.contains("invalid value type"));
     }
 }

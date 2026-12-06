@@ -541,6 +541,7 @@
     }
     const ctrl = new AbortController();
     state.sseAbort = ctrl;
+    let stableTimer = null;
 
     try {
       const resp = await fetch("/v1/events", {
@@ -554,8 +555,15 @@
       if (!resp.ok || !resp.body) {
         throw new Error(`HTTP ${resp.status}`);
       }
-      state.sseRetryMs = 1000;
       setStreamState("Live SSE", "ok");
+
+      // Only reset exponential backoff after the stream stays open stably (>= 5s)
+      // or delivers real audit/resync traffic, so HTTP 200 + immediate EOF still backs off.
+      stableTimer = window.setTimeout(() => {
+        if (!ctrl.signal.aborted && state.sseAbort === ctrl) {
+          state.sseRetryMs = 1000;
+        }
+      }, 5000);
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
@@ -569,7 +577,9 @@
         while ((sep = buf.indexOf("\n\n")) !== -1) {
           const block = buf.slice(0, sep);
           buf = buf.slice(sep + 2);
-          handleSseEvent(block);
+          if (handleSseEvent(block)) {
+            state.sseRetryMs = 1000;
+          }
         }
       }
 
@@ -577,6 +587,10 @@
       scheduleEventReconnect(ctrl);
     } catch (err) {
       scheduleEventReconnect(ctrl);
+    } finally {
+      if (stableTimer !== null) {
+        window.clearTimeout(stableTimer);
+      }
     }
   }
 
@@ -600,10 +614,13 @@
           state.audit = state.audit.slice(-80);
         }
         fetchSnapshot();
+        return true;
       } catch (_) {}
     } else if (eventName === "resync") {
       fetchSnapshot();
+      return true;
     }
+    return false;
   }
 
   function openModal() {

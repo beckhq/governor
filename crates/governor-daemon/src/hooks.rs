@@ -1,10 +1,11 @@
-use crate::reaper::{is_safe_target_pgid, reap_pgid};
+use crate::reaper::{is_pgid_alive, is_safe_target_pgid, reap_pgid};
 use governor_core::{FenceToken, LeaseMode, sanitize_meta_key, validate_meta_keys};
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::sync::watch;
 
 const MAX_DETAIL_BYTES: usize = 2048;
 /// Maximum bytes retained per stream (stdout/stderr) while continuously draining pipes
@@ -71,6 +72,17 @@ pub fn sanitize_hook_meta_key(raw: &str) -> Option<String> {
 /// Executes a configured shell hook inside its own POSIX process group with a strict timeout
 /// and bounded stdout/stderr streaming capture.
 pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> HookOutcome {
+    run_hook_cancellable(command, ctx, timeout, None).await
+}
+
+/// Executes a configured shell hook with an optional daemon shutdown receiver so graceful shutdown
+/// cleanly terminates and reaps the hook's entire isolated PGID before releasing hook tracking.
+pub async fn run_hook_cancellable(
+    command: &str,
+    ctx: &HookContext,
+    timeout: Duration,
+    mut shutdown_rx: Option<watch::Receiver<bool>>,
+) -> HookOutcome {
     let validated_meta = match validate_meta_keys(&ctx.meta) {
         Ok(pairs) => pairs,
         Err(err) => {
@@ -213,18 +225,36 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
     };
 
     // Apply a single unified deadline across BOTH child exit AND pipe draining so a hook that
-    // backgrounds a subprocess inheriting stdout/stderr (`sleep 3600 & exit 0`) cannot hang.
+    // backgrounds a subprocess inheriting stdout/stderr (`sleep 3600 & exit 0`) cannot hang,
+    // while also waking immediately if daemon shutdown is signalled.
     let deadline = tokio::time::Instant::now() + timeout;
-    let completion = tokio::time::timeout_at(deadline, async {
-        let status = child.wait().await?;
-        let stdout = (&mut stdout_task).await.unwrap_or_default();
-        let stderr = (&mut stderr_task).await.unwrap_or_default();
-        Ok::<_, std::io::Error>((status, stdout, stderr))
-    })
-    .await;
+    enum WaitResult {
+        Finished(Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>),
+        TimedOut,
+        Shutdown,
+    }
+    let wait_res = tokio::select! {
+        res = tokio::time::timeout_at(deadline, async {
+            let status = child.wait().await?;
+            let stdout = (&mut stdout_task).await.unwrap_or_default();
+            let stderr = (&mut stderr_task).await.unwrap_or_default();
+            Ok::<_, std::io::Error>((status, stdout, stderr))
+        }) => match res {
+            Ok(inner) => WaitResult::Finished(inner),
+            Err(_) => WaitResult::TimedOut,
+        },
+        _ = wait_for_shutdown(&mut shutdown_rx) => WaitResult::Shutdown,
+    };
 
-    match completion {
-        Ok(Ok((status, stdout, stderr))) => {
+    match wait_res {
+        WaitResult::Finished(Ok((status, stdout, stderr))) => {
+            // Even when the shell exits cleanly and pipes reach EOF, reap any detached background
+            // descendants still alive in `child_pgid` (e.g. `sleep 3600 >/dev/null 2>&1 &`).
+            if let Some(pgid) = child_pgid
+                && is_pgid_alive(pgid)
+            {
+                let _ = reap_pgid(pgid, Duration::from_secs(2)).await;
+            }
             cancel_guard.armed = false;
             let code = status.code();
             let detail = summarize_output(&stdout, &stderr, code);
@@ -235,12 +265,9 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
                 detail,
             }
         }
-        Ok(Err(err)) => {
-            stdout_task.abort();
-            stderr_task.abort();
-            if let Some(pgid) = child_pgid {
-                let _ = reap_pgid(pgid, Duration::from_secs(2)).await;
-            }
+        WaitResult::Finished(Err(err)) => {
+            reap_hook_child_and_pipes(child_pgid, &mut child, &mut stdout_task, &mut stderr_task)
+                .await;
             cancel_guard.armed = false;
             HookOutcome {
                 success: false,
@@ -249,13 +276,9 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
                 detail: format!("hook wait error: {err}"),
             }
         }
-        Err(_) => {
-            if let Some(pgid) = child_pgid {
-                let _ = reap_pgid(pgid, Duration::from_secs(2)).await;
-            }
-            stdout_task.abort();
-            stderr_task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        WaitResult::TimedOut => {
+            reap_hook_child_and_pipes(child_pgid, &mut child, &mut stdout_task, &mut stderr_task)
+                .await;
             cancel_guard.armed = false;
             HookOutcome {
                 success: false,
@@ -264,7 +287,67 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
                 detail: format!("hook timed out after {}s", timeout.as_secs()),
             }
         }
+        WaitResult::Shutdown => {
+            reap_hook_child_and_pipes(child_pgid, &mut child, &mut stdout_task, &mut stderr_task)
+                .await;
+            cancel_guard.armed = false;
+            HookOutcome {
+                success: false,
+                exit_code: None,
+                timed_out: false,
+                detail: "hook cancelled by daemon shutdown".to_string(),
+            }
+        }
     }
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut Option<watch::Receiver<bool>>) {
+    let Some(rx) = shutdown_rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Reaps the hook's isolated PGID while concurrently reaping the direct child zombie and
+/// awaiting completion of aborted pipe reader tasks before returning.
+async fn reap_hook_child_and_pipes(
+    child_pgid: Option<i32>,
+    child: &mut tokio::process::Child,
+    stdout_task: &mut tokio::task::JoinHandle<Vec<u8>>,
+    stderr_task: &mut tokio::task::JoinHandle<Vec<u8>>,
+) {
+    if let Some(pgid) = child_pgid {
+        let reap_fut = reap_pgid(pgid, Duration::from_secs(2));
+        tokio::pin!(reap_fut);
+        let mut child_waited = false;
+        loop {
+            tokio::select! {
+                _ = &mut reap_fut => break,
+                _ = child.wait(), if !child_waited => {
+                    child_waited = true;
+                }
+            }
+        }
+        if !child_waited {
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+        }
+    } else {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+    }
+    stdout_task.abort();
+    stderr_task.abort();
+    let _ = tokio::time::timeout(Duration::from_millis(250), stdout_task).await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), stderr_task).await;
 }
 
 /// Continuously drains an async reader while keeping at most `cap` bytes in memory.
@@ -403,5 +486,60 @@ mod tests {
             "hook took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "OS process-reaping test: run with GOVERNOR_INTEGRATION_TESTS=1 cargo test -- --ignored"]
+    async fn hook_reaps_detached_descendant_even_after_clean_exit_and_pipe_eof() {
+        if std::env::var("GOVERNOR_INTEGRATION_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let mut ctx = sample_ctx(HookEvent::OnGrant);
+        ctx.meta.clear();
+
+        let cmd = format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            pid_file.display()
+        );
+        let out = run_hook(&cmd, &ctx, Duration::from_secs(5)).await;
+        assert!(out.success, "expected clean hook exit: {out:?}");
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            // Detached descendant in the hook's PGID must already be reaped before `run_hook` returns.
+            let rc = unsafe { libc::kill(child_pid, 0) };
+            assert_ne!(
+                rc, 0,
+                "detached hook descendant pid {child_pid} survived run_hook return"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "OS process-reaping test: run with GOVERNOR_INTEGRATION_TESTS=1 cargo test -- --ignored"]
+    async fn hook_shutdown_signal_reaps_pgid_cleanly() {
+        if std::env::var("GOVERNOR_INTEGRATION_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let mut ctx = sample_ctx(HookEvent::OnGrant);
+        ctx.meta.clear();
+        let (tx, rx) = watch::channel(false);
+
+        let started = std::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            run_hook_cancellable("sleep 30", &ctx, Duration::from_secs(30), Some(rx)).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(true);
+        let out = handle.await.unwrap();
+        assert!(!out.success);
+        assert!(out.detail.contains("daemon shutdown"));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }
