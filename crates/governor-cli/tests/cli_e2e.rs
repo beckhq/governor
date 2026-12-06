@@ -407,3 +407,89 @@ fn cli_v02_pools_env_export_next_counters_token_generate_remote_http_and_ui() {
     assert_eq!(reload_json["type"], "config_reloaded");
     assert_eq!(reload_json["pools_count"], 1);
 }
+
+#[test]
+fn cli_run_max_runtime_terminates_child_cancels_lease_and_exits_124() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("state").join("e2e-max-runtime.sock");
+    let pid_file = dir.path().join("child.pid");
+    let _guard = DaemonGuard {
+        bin: env!("CARGO_BIN_EXE_governor").to_string(),
+        socket: socket.clone(),
+    };
+
+    // Zero duration is rejected cleanly at argument validation time.
+    let zero_out = governor(&socket)
+        .args([
+            "run",
+            "-r",
+            "build-box",
+            "--max-runtime",
+            "0s",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!zero_out.status.success());
+
+    // Long-running child under a 60s TTL lease must be terminated after 1s by --max-runtime.
+    let started = std::time::Instant::now();
+    let out = governor(&socket)
+        .args([
+            "--json",
+            "run",
+            "-r",
+            "build-box",
+            "--owner",
+            "lane:timeout",
+            "--ttl",
+            "60s",
+            "--max-runtime",
+            "1s",
+            "--",
+            "sh",
+            "-c",
+            &format!("echo $$ > '{}'; sleep 30", pid_file.display()),
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(124));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "max-runtime should terminate well before the 60s lease TTL (elapsed {:?})",
+        started.elapsed()
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let err_json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert_eq!(err_json["code"], "max_runtime_exceeded");
+
+    // Verify child PID was reaped cleanly.
+    #[cfg(unix)]
+    if let Ok(pid_raw) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = pid_raw.trim().parse::<i32>()
+    {
+        let rc = unsafe { libc::kill(pid, 0) };
+        assert_ne!(
+            rc, 0,
+            "child pid {pid} should be terminated after --max-runtime"
+        );
+    }
+
+    // Verify the lease was cancelled and the resource slot is no longer held.
+    let status_out = governor(&socket)
+        .args(["--json", "status", "-r", "build-box"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert!(
+        status_json["resources"][0]["active_leases"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "lease must be cancelled after --max-runtime termination"
+    );
+}

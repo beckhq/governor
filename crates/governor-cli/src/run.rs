@@ -24,6 +24,7 @@ pub struct RunOptions {
     pub priority: i32,
     pub no_wait: bool,
     pub wait_timeout_secs: Option<u64>,
+    pub max_runtime_secs: Option<u64>,
     pub label: Option<String>,
     pub meta: BTreeMap<String, String>,
     pub cmd: Vec<String>,
@@ -39,6 +40,15 @@ pub async fn execute_run(
     config: &GovernorConfig,
     opts: RunOptions,
 ) -> ExitCode {
+    if opts.max_runtime_secs == Some(0) {
+        emit_error(
+            opts.json,
+            "invalid_arguments",
+            "--max-runtime must be greater than 0s",
+        );
+        return ExitCode::from(2);
+    }
+
     let (program, args) = match opts.cmd.split_first() {
         Some(pair) => pair,
         None => {
@@ -320,12 +330,21 @@ pub async fn execute_run(
         }
     };
 
+    let child_started_at = tokio::time::Instant::now();
+    let max_runtime_deadline = opts
+        .max_runtime_secs
+        .map(|secs| child_started_at + Duration::from_secs(secs));
+
     let local_host_id = resolve_host_id(config);
     let tracked_pgid: Option<TrackedPgid> = child
         .id()
         .map(|pid| capture_tracked_pgid_with_host(pid as i32, Some(local_host_id.clone())));
     if let Some(tracked) = &tracked_pgid {
-        let rem = remaining_until(initial_deadline);
+        let effective_attach_deadline = match max_runtime_deadline {
+            Some(mr) => initial_deadline.min(mr),
+            None => initial_deadline,
+        };
+        let rem = remaining_until(effective_attach_deadline);
         let attach_deadline_sleep = tokio::time::sleep(rem);
         tokio::pin!(attach_deadline_sleep);
         let attach_timeout = Duration::from_secs(5).min(rem.max(Duration::from_millis(1)));
@@ -340,6 +359,24 @@ pub async fn execute_run(
 
         let attach_err = tokio::select! {
             _ = &mut attach_deadline_sleep => {
+                if max_runtime_deadline.is_some_and(|mr| tokio::time::Instant::now() >= mr) {
+                    let _ = reap_child_and_pgid(&mut child, tracked, grace).await;
+                    let _ = client.request(&RpcRequest::CancelLease {
+                        resource: lease.resource.clone(),
+                        lease_id: Some(lease.lease_id.clone()),
+                        owner: None,
+                        reason: Some("max-runtime exceeded".into()),
+                    }).await;
+                    emit_error(
+                        opts.json,
+                        "max_runtime_exceeded",
+                        &format!(
+                            "child command exceeded --max-runtime ({}s) and was terminated",
+                            opts.max_runtime_secs.unwrap_or(0)
+                        ),
+                    );
+                    return ExitCode::from(124);
+                }
                 Some("lease reached local expiry deadline during PGID attachment".to_string())
             }
             sig = sig_listener.recv() => {
@@ -465,6 +502,14 @@ pub async fn execute_run(
         }
     });
 
+    let max_runtime_fut = async {
+        match max_runtime_deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(max_runtime_fut);
+
     let exit_code = tokio::select! {
         status_res = child.wait() => {
             let _ = hb_stop_tx.send(());
@@ -546,6 +591,32 @@ pub async fn execute_run(
                 &format!("stopped child because active lease was lost: {reason}"),
             );
             1
+        }
+        _ = &mut max_runtime_fut => {
+            let _ = hb_stop_tx.send(());
+            let _ = hb_task.await;
+
+            if let Some(tracked) = &tracked_pgid {
+                let _ = reap_child_and_pgid(&mut child, tracked, grace).await;
+            } else {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            let _ = client.request(&RpcRequest::CancelLease {
+                resource: lease.resource.clone(),
+                lease_id: Some(lease.lease_id.clone()),
+                owner: None,
+                reason: Some("max-runtime exceeded".into()),
+            }).await;
+            emit_error(
+                opts.json,
+                "max_runtime_exceeded",
+                &format!(
+                    "child command exceeded --max-runtime ({}s) and was terminated",
+                    opts.max_runtime_secs.unwrap_or(0)
+                ),
+            );
+            124
         }
         sig = sig_listener.recv() => {
             let _ = hb_stop_tx.send(());

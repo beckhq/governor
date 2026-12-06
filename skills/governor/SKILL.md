@@ -23,8 +23,8 @@ Use `governor` whenever multiple agents or background jobs share resources that 
   # Shared read-only access (lint, typecheck, read-only test suite)
   governor run -r <resource> --mode shared -- <command...>
 
-  # Fail fast (exit 75 without enqueueing) or bound wait time in the queue
-  governor run -r <resource> --wait-timeout 60s -- <command...>
+  # Fail fast (exit 75 without enqueueing), bound queue wait, or cap child wall-clock runtime (exit 124)
+  governor run -r <resource> --wait-timeout 60s --max-runtime 15m -- <command...>
   governor run -r <resource> --no-wait -- <command...>
 
   # Optional non-sensitive label for status output (only executable basename is stored by default)

@@ -87,7 +87,7 @@ Every hook runs in its own POSIX process group with a unified timeout covering b
 
 ## 6. Strict Host-Aware PGID-Only Process Reaping
 
-1. `governor run` starts its child in a dedicated POSIX process group (`setpgid(0, 0)`) and attaches `(pgid, boot_time_secs, start_time_us, host_id)`.
+1. `governor run` starts its child in a dedicated POSIX process group (`setpgid(0, 0)`) and attaches `(pgid, boot_time_secs, start_time_us, host_id)`. An optional `--max-runtime <dur>` enforces a hard local monotonic wall-clock ceiling independent of lease TTL heartbeats: on expiry it stops heartbeats, reaps the child PGID, cancels the lease (`max-runtime exceeded`), and exits with code `124`.
 2. Local PGIDs are validated against exact host boot time and exact live leader process start time before signalling `-pgid` (`SIGTERM` -> `reap_grace` -> `SIGKILL`).
 3. Remote PGIDs whose `host_id` differs from the hub's `host_id` are never signalled on the hub (marked `skipped_remote_host` without false quarantine); remote `governor run` wrappers reap their own local child PGID immediately when heartbeat `Renew` fails, expires, or is cancelled.
 4. Persisted `PendingReap` barriers (including `requires_postcondition`) block promotions across sweeps and crash restarts until cleanup completes.

@@ -77,6 +77,14 @@ fn parse_duration_arg(raw: &str) -> Result<u64, String> {
     parse_duration_secs(raw).map_err(|e| e.to_string())
 }
 
+fn parse_nonzero_duration_arg(raw: &str) -> Result<u64, String> {
+    let secs = parse_duration_secs(raw).map_err(|e| e.to_string())?;
+    if secs == 0 {
+        return Err("duration must be greater than 0s".to_string());
+    }
+    Ok(secs)
+}
+
 fn parse_meta_kv(raw: &str) -> Result<(String, String), String> {
     let Some((k, v)) = raw.split_once('=') else {
         return Err(format!("invalid --meta `{raw}`: expected KEY=VALUE"));
@@ -111,6 +119,9 @@ enum Command {
         /// Maximum time to wait in the queue before timing out (e.g. 60s, 5m).
         #[arg(long, value_parser = parse_duration_arg)]
         wait_timeout: Option<u64>,
+        /// Hard monotonic wall-clock ceiling on child command runtime (e.g. 30s, 15m, 1h), independent of lease TTL heartbeats.
+        #[arg(long, value_parser = parse_nonzero_duration_arg)]
+        max_runtime: Option<u64>,
         /// Optional non-secret display label for `governor ls` (defaults to executable name only).
         #[arg(long)]
         label: Option<String>,
@@ -527,6 +538,7 @@ async fn main() -> ExitCode {
             priority,
             no_wait,
             wait_timeout,
+            max_runtime,
             label,
             meta,
             cmd,
@@ -566,6 +578,7 @@ async fn main() -> ExitCode {
                     priority,
                     no_wait,
                     wait_timeout_secs: wait_timeout,
+                    max_runtime_secs: max_runtime,
                     label,
                     meta: meta.into_iter().collect::<BTreeMap<_, _>>(),
                     cmd,
@@ -1583,5 +1596,36 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(pool_acq.command, Command::Acquire { .. }));
+
+        let run_max = Cli::try_parse_from([
+            "governor",
+            "run",
+            "-r",
+            "build-box",
+            "--max-runtime",
+            "15m",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run_max.command,
+            Command::Run {
+                max_runtime: Some(900),
+                ..
+            }
+        ));
+
+        let run_zero = Cli::try_parse_from([
+            "governor",
+            "run",
+            "-r",
+            "build-box",
+            "--max-runtime",
+            "0s",
+            "--",
+            "true",
+        ]);
+        assert!(run_zero.is_err(), "--max-runtime 0s must be rejected");
     }
 }
