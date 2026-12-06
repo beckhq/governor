@@ -66,6 +66,7 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::fs;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn test_paths(dir: &tempfile::TempDir) -> RuntimePaths {
@@ -1169,9 +1170,15 @@ mod tests {
         ))
         .unwrap();
 
-        let daemon = DaemonServer::start_background(cfg, paths.clone())
-            .await
-            .unwrap();
+        let clk = Arc::new(governor_core::FakeClock::new(chrono::Utc::now()));
+        let daemon = DaemonServer::start_background_with_clock(
+            cfg,
+            None,
+            paths.clone(),
+            Arc::clone(&clk) as Arc<dyn governor_core::Clock>,
+        )
+        .await
+        .unwrap();
         let client = DaemonClient::new(&paths.socket_path);
 
         // NextCounter works for Worker role and is monotonic across calls.
@@ -1226,7 +1233,7 @@ mod tests {
         let pf = fs::read_to_string(&post_fail_log).unwrap();
         assert!(pf.starts_with("on_postcondition_fail:dirty db"));
 
-        // Acquire gpu and wait past 1s idle_warn_after -> stall_check fails -> on_stall fires once.
+        // Acquire gpu and advance FakeClock deterministically past 1s idle_warn_after (zero wall-clock sleep!).
         let _gpu_lease = match client
             .request(&base_acquire("gpu", "w2", LeaseMode::Exclusive))
             .await
@@ -1235,7 +1242,8 @@ mod tests {
             RpcResponse::Granted { lease } => lease,
             other => panic!("expected grant, got {other:?}"),
         };
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        clk.advance(chrono::Duration::seconds(2));
+        daemon.trigger_sweep_now().await;
         daemon.wait_hooks_idle().await;
         let stall_lines: Vec<String> = fs::read_to_string(&stall_log)
             .unwrap_or_default()
@@ -1536,6 +1544,403 @@ mod tests {
         assert!(html.contains("GOVERNOR"));
         assert!(html.contains("/app.js"));
 
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_ownership_blocks_cross_actor_renew_release_attach_pgid_and_steal() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let tok_a = generate_token().unwrap();
+        let tok_b = generate_token().unwrap();
+        let cfg = GovernorConfig::from_toml_str(&format!(
+            r#"
+            [daemon.http]
+            listen = "127.0.0.1:0"
+
+            [[auth.tokens]]
+            id = "worker-a"
+            role = "worker"
+            token = "{}"
+
+            [[auth.tokens]]
+            id = "worker-b"
+            role = "worker"
+            token = "{}"
+            "#,
+            tok_a.expose(),
+            tok_b.expose(),
+        ))
+        .unwrap();
+
+        let daemon = DaemonServer::start_background(cfg, paths).await.unwrap();
+        let base_url = format!("http://{}", daemon.http_addr.unwrap());
+        let c_a = DaemonClient::new_http(&base_url, Some(tok_a)).unwrap();
+        let c_b = DaemonClient::new_http(&base_url, Some(tok_b)).unwrap();
+
+        let lease_a = match c_a
+            .request(&base_acquire(
+                "shared-db",
+                "same-owner",
+                LeaseMode::Exclusive,
+            ))
+            .await
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+
+        // Cross-actor Acquire with same owner + try_only MUST return Busy (no idempotent hijack).
+        let mut hijack_acq = base_acquire("shared-db", "same-owner", LeaseMode::Exclusive);
+        if let RpcRequest::Acquire { try_only, .. } = &mut hijack_acq {
+            *try_only = true;
+        }
+        assert!(matches!(
+            c_b.request(&hijack_acq).await.unwrap(),
+            RpcResponse::Busy { .. }
+        ));
+
+        // Cross-actor Renew, Release, AttachPgid, CancelLease MUST all be rejected as unauthorized.
+        assert!(matches!(
+            c_b.request(&RpcRequest::Renew {
+                resource: "shared-db".into(),
+                lease_id: lease_a.lease_id.clone(),
+                ttl_secs: Some(300),
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+        assert!(matches!(
+            c_b.request(&RpcRequest::Release {
+                resource: "shared-db".into(),
+                lease_id: lease_a.lease_id.clone(),
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+        assert!(matches!(
+            c_b.request(&RpcRequest::AttachPgid {
+                resource: "shared-db".into(),
+                lease_id: lease_a.lease_id.clone(),
+                pgid: 4242,
+                boot_time_secs: None,
+                start_time_us: None,
+                host_id: None,
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+        assert!(matches!(
+            c_b.request(&RpcRequest::CancelLease {
+                resource: "shared-db".into(),
+                lease_id: None,
+                owner: Some("same-owner".into()),
+                reason: None,
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
+
+        // Original owner worker-a CAN still renew and release cleanly.
+        assert!(matches!(
+            c_a.request(&RpcRequest::Renew {
+                resource: "shared-db".into(),
+                lease_id: lease_a.lease_id.clone(),
+                ttl_secs: Some(300),
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Renewed { .. }
+        ));
+        assert!(matches!(
+            c_a.request(&RpcRequest::Release {
+                resource: "shared-db".into(),
+                lease_id: lease_a.lease_id,
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Released { .. }
+        ));
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_cancel_or_expiry_with_remote_pgid_quarantines_dirty_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let worker_tok = generate_token().unwrap();
+        let op_tok = generate_token().unwrap();
+        let cfg = GovernorConfig::from_toml_str(&format!(
+            r#"
+            [daemon]
+            host_id = "hub-local"
+
+            [daemon.http]
+            listen = "127.0.0.1:0"
+
+            [[auth.tokens]]
+            id = "worker-1"
+            role = "worker"
+            token = "{}"
+
+            [[auth.tokens]]
+            id = "ops-1"
+            role = "operator"
+            token = "{}"
+            "#,
+            worker_tok.expose(),
+            op_tok.expose(),
+        ))
+        .unwrap();
+
+        let clk = Arc::new(governor_core::FakeClock::new(chrono::Utc::now()));
+        let daemon = DaemonServer::start_background_with_clock(
+            cfg,
+            None,
+            paths,
+            Arc::clone(&clk) as Arc<dyn governor_core::Clock>,
+        )
+        .await
+        .unwrap();
+        let base_url = format!("http://{}", daemon.http_addr.unwrap());
+        let c_w = DaemonClient::new_http(&base_url, Some(worker_tok)).unwrap();
+        let c_op = DaemonClient::new_http(&base_url, Some(op_tok)).unwrap();
+
+        // Case 1: Forced operator cancel with HTTP-attached PGID (even omitting host_id) quarantines Dirty!
+        let lease1 = match c_w
+            .request(&base_acquire("gpu-cancel", "w1", LeaseMode::Exclusive))
+            .await
+            .unwrap()
+        {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert!(matches!(
+            c_w.request(&RpcRequest::AttachPgid {
+                resource: "gpu-cancel".into(),
+                lease_id: lease1.lease_id.clone(),
+                pgid: 55555,
+                boot_time_secs: None,
+                start_time_us: None,
+                host_id: None,
+            })
+            .await
+            .unwrap(),
+            RpcResponse::PgidAttached { pgid: 55555, .. }
+        ));
+        // Enqueue waiter w2 behind w1.
+        assert!(matches!(
+            c_w.request(&base_acquire("gpu-cancel", "w2", LeaseMode::Exclusive))
+                .await
+                .unwrap(),
+            RpcResponse::Queued { position: 0, .. }
+        ));
+        // Operator cancels w1 -> remote PGID cannot be reaped locally -> resource MUST be Dirty, w2 NOT promoted!
+        assert!(matches!(
+            c_op.request(&RpcRequest::CancelLease {
+                resource: "gpu-cancel".into(),
+                lease_id: Some(lease1.lease_id),
+                owner: None,
+                reason: Some("forced".into()),
+            })
+            .await
+            .unwrap(),
+            RpcResponse::Cancelled { .. }
+        ));
+        let st1 = c_op
+            .request(&RpcRequest::Status {
+                resource: Some("gpu-cancel".into()),
+            })
+            .await
+            .unwrap();
+        match st1 {
+            RpcResponse::Status { resources, .. } => {
+                assert_eq!(
+                    resources[0].status,
+                    governor_core::ResourceStatusKind::Dirty
+                );
+                assert!(resources[0].active_leases.is_empty());
+                assert_eq!(resources[0].queue.len(), 1);
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+
+        // Case 2: TTL expiry with HTTP-attached PGID also quarantines Dirty fail-closed!
+        let mut short_acq = base_acquire("gpu-expire", "w1", LeaseMode::Exclusive);
+        if let RpcRequest::Acquire { ttl_secs, .. } = &mut short_acq {
+            *ttl_secs = Some(10);
+        }
+        let lease2 = match c_w.request(&short_acq).await.unwrap() {
+            RpcResponse::Granted { lease } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert!(matches!(
+            c_w.request(&RpcRequest::AttachPgid {
+                resource: "gpu-expire".into(),
+                lease_id: lease2.lease_id,
+                pgid: 66666,
+                boot_time_secs: None,
+                start_time_us: None,
+                host_id: Some("hub-local".into()), // spoofed hub host_id still forced remote over HTTP!
+            })
+            .await
+            .unwrap(),
+            RpcResponse::PgidAttached { pgid: 66666, .. }
+        ));
+        assert!(matches!(
+            c_w.request(&base_acquire("gpu-expire", "w2", LeaseMode::Exclusive))
+                .await
+                .unwrap(),
+            RpcResponse::Queued { position: 0, .. }
+        ));
+        clk.advance(chrono::Duration::seconds(11));
+        daemon.trigger_sweep_now().await;
+
+        let st2 = c_op
+            .request(&RpcRequest::Status {
+                resource: Some("gpu-expire".into()),
+            })
+            .await
+            .unwrap();
+        match st2 {
+            RpcResponse::Status { resources, .. } => {
+                assert_eq!(
+                    resources[0].status,
+                    governor_core::ResourceStatusKind::Dirty
+                );
+                assert!(resources[0].active_leases.is_empty());
+                assert_eq!(resources[0].queue.len(), 1);
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_host_origin_and_body_limit_guards_protect_loopback_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [daemon.http]
+            listen = "127.0.0.1:0"
+            "#,
+        )
+        .unwrap();
+
+        let daemon = DaemonServer::start_background(cfg, paths).await.unwrap();
+        let addr = daemon.http_addr.unwrap();
+        let base_url = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // 1. Forged non-loopback Host header (DNS rebinding) -> 403 Forbidden.
+        let rebind = http
+            .post(format!("{base_url}/v1/rpc"))
+            .header("host", "evil.example:7331")
+            .json(&RpcRequest::Ping)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), 403);
+
+        // 2. Cross-origin Origin header (browser CSRF) -> 403 Forbidden.
+        let csrf = http
+            .post(format!("{base_url}/v1/rpc"))
+            .header("origin", "https://evil.example")
+            .json(&RpcRequest::Ping)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), 403);
+
+        // 3. Same-origin loopback Origin -> 200 OK.
+        let ok = http
+            .post(format!("{base_url}/v1/rpc"))
+            .header("origin", &base_url)
+            .json(&RpcRequest::Ping)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+
+        // 4. Oversized >1 MiB body -> 413 Payload Too Large.
+        let huge = vec![b'a'; 1024 * 1024 + 64];
+        let too_big = http
+            .post(format!("{base_url}/v1/rpc"))
+            .header("content-type", "application/json")
+            .body(huge)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_big.status(), 413);
+
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_reload_serializes_cleanly_with_active_acquires() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let cfg_path = dir.path().join("governor.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+            [resources.slot-1]
+            [pools.p]
+            members = ["slot-1"]
+            "#,
+        )
+        .unwrap();
+        let (cfg, loaded) = load_config(Some(&cfg_path)).unwrap();
+        let daemon = DaemonServer::start_background_with_config_path(cfg, loaded, paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        let c_reload = client.clone();
+        let reload_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let resp = c_reload.request(&RpcRequest::ReloadConfig).await.unwrap();
+                assert!(matches!(resp, RpcResponse::ConfigReloaded { .. }));
+            }
+        });
+
+        let c_work = client.clone();
+        let work_task = tokio::spawn(async move {
+            let mut last_fence = 0u64;
+            for i in 0..10 {
+                let lease = match c_work
+                    .request(&base_acquire("p", &format!("w-{i}"), LeaseMode::Exclusive))
+                    .await
+                    .unwrap()
+                {
+                    RpcResponse::Granted { lease } => lease,
+                    other => panic!("expected grant, got {other:?}"),
+                };
+                assert!(lease.fence.0 > last_fence);
+                last_fence = lease.fence.0;
+                assert!(matches!(
+                    c_work
+                        .request(&RpcRequest::Release {
+                            resource: lease.resource,
+                            lease_id: lease.lease_id,
+                        })
+                        .await
+                        .unwrap(),
+                    RpcResponse::Released { .. }
+                ));
+            }
+        });
+
+        reload_task.await.unwrap();
+        work_task.await.unwrap();
         daemon.shutdown().await.unwrap();
     }
 }

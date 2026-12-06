@@ -1,18 +1,20 @@
 use crate::DaemonError;
-use crate::auth::{CallerContext, authenticate_bearer};
+use crate::auth::{CallerContext, CallerTransport, authenticate_bearer};
 use crate::paths::expand_tilde;
 use crate::server::{
-    AcquireParams, BeginAcquireResult, DaemonShared, WaitOutcome, begin_acquire_locked,
-    cancel_undelivered_lease_without_promote_locked, dispatch_rpc, promote_and_notify_locked,
-    settle_abandoned_subscriber,
+    AcquireParams, BeginAcquireResult, DaemonShared, GrantDelivery, WaitOutcome,
+    begin_acquire_locked, cancel_undelivered_lease_without_promote_locked, dispatch_rpc,
+    promote_and_notify_locked, settle_abandoned_subscriber,
 };
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use governor_core::{CallerRole, GovernorConfig, RpcRequest, RpcResponse};
+use futures_util::Stream;
+use governor_core::{CallerRole, GovernorConfig, Lease, RpcRequest, RpcResponse};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -22,13 +24,20 @@ use std::fs::File;
 use std::io::BufReader as StdBufReader;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
+
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 64;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_CONN_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// Pre-bound TCP listener and optional TLS acceptor for the optional HTTP/HTTPS transport.
 pub(crate) struct HttpListenerBinding {
@@ -174,63 +183,211 @@ pub(crate) fn build_router(shared: Arc<DaemonShared>) -> Router {
         .route("/v1/events", get(handle_events))
         .route("/", get(crate::web::serve_index))
         .route("/{*path}", get(crate::web::serve_path))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&shared),
+            guard_host_and_origin,
+        ))
         .with_state(shared)
 }
 
+fn extract_host_without_port(authority: &str) -> &str {
+    let trimmed = authority.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &trimmed[..=end + 1];
+        }
+        return trimmed;
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => trimmed,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "::1"
+    )
+}
+
+fn parse_origin_authority(origin: &str) -> Option<&str> {
+    let trimmed = origin.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(authority)
+}
+
+/// Rejects DNS-rebinding `Host` headers on loopback listeners and cross-origin browser `Origin`
+/// headers to protect unauthenticated localhost listeners from cross-site drive-by mutations.
+async fn guard_host_and_origin(
+    State(shared): State<Arc<DaemonShared>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host_authority = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+
+    if !shared.http_non_loopback
+        && let Some(authority) = host_authority
+        && !is_loopback_host(extract_host_without_port(authority))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(RpcResponse::Error {
+                code: "forbidden_host".to_string(),
+                message: "non-loopback Host header rejected on loopback listener".to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    if let Some(origin_raw) = req.headers().get(header::ORIGIN) {
+        let Ok(origin_str) = origin_raw.to_str() else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(RpcResponse::Error {
+                    code: "forbidden_origin".to_string(),
+                    message: "invalid Origin header".to_string(),
+                }),
+            )
+                .into_response();
+        };
+        let Some(origin_authority) = parse_origin_authority(origin_str) else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(RpcResponse::Error {
+                    code: "forbidden_origin".to_string(),
+                    message: "cross-origin request rejected".to_string(),
+                }),
+            )
+                .into_response();
+        };
+
+        let origin_host = extract_host_without_port(origin_authority);
+        if !shared.http_non_loopback && !is_loopback_host(origin_host) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(RpcResponse::Error {
+                    code: "forbidden_origin".to_string(),
+                    message: "non-loopback Origin rejected on loopback listener".to_string(),
+                }),
+            )
+                .into_response();
+        }
+
+        if let Some(host_auth) = host_authority
+            && !origin_authority.eq_ignore_ascii_case(host_auth)
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(RpcResponse::Error {
+                    code: "forbidden_origin".to_string(),
+                    message: "cross-origin Origin/Host mismatch rejected".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
 /// Runs the bound HTTP or HTTPS server until `shutdown_rx` becomes `true`, tracking active
-/// connections in `shared.conn_tracker` so daemon shutdown quiesces cleanly.
+/// connections in `shared.conn_tracker` and bounding both TLS handshakes and graceful shutdown
+/// so wedged peers can never stall daemon shutdown.
 pub(crate) async fn serve_http(
     binding: HttpListenerBinding,
     shared: Arc<DaemonShared>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let app = build_router(Arc::clone(&shared));
+    let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
 
-    if let Some(tls_acceptor) = binding.tls_acceptor {
-        loop {
-            tokio::select! {
-                accept_res = binding.tcp_listener.accept() => {
-                    if let Ok((stream, _peer)) = accept_res {
-                        let acceptor = tls_acceptor.clone();
-                        let app_clone = app.clone();
-                        let guard = shared.conn_tracker.enter();
-                        let mut conn_shutdown = shutdown_rx.clone();
-                        tokio::spawn(async move {
-                            let _guard = guard;
-                            let Ok(tls_stream) = acceptor.accept(stream).await else {
-                                return;
-                            };
-                            let io = TokioIo::new(tls_stream);
-                            let service = hyper::service::service_fn(move |req| {
-                                app_clone.clone().oneshot(req)
-                            });
-                            let builder = AutoBuilder::new(TokioExecutor::new());
-                            let conn = builder.serve_connection(io, service);
-                            tokio::pin!(conn);
-                            tokio::select! {
-                                _ = conn.as_mut() => {}
-                                _ = wait_shutdown(&mut conn_shutdown) => {
-                                    conn.as_mut().graceful_shutdown();
-                                    let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+    loop {
+        tokio::select! {
+            accept_res = binding.tcp_listener.accept() => {
+                let Ok((stream, _peer)) = accept_res else {
+                    continue;
+                };
+                let app_clone = app.clone();
+                let guard = shared.conn_tracker.enter();
+                let mut conn_shutdown = shutdown_rx.clone();
+
+                if let Some(acceptor) = binding.tls_acceptor.clone() {
+                    let sem = Arc::clone(&handshake_sem);
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let permit = tokio::select! {
+                            res = sem.acquire_owned() => match res {
+                                Ok(p) => p,
+                                Err(_) => return,
+                            },
+                            _ = wait_shutdown(&mut conn_shutdown) => return,
+                        };
+                        let tls_stream = tokio::select! {
+                            res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => {
+                                match res {
+                                    Ok(Ok(s)) => s,
+                                    _ => return,
                                 }
                             }
+                            _ = wait_shutdown(&mut conn_shutdown) => return,
+                        };
+                        drop(permit);
+
+                        let io = TokioIo::new(tls_stream);
+                        let service = hyper::service::service_fn(move |req| {
+                            app_clone.clone().oneshot(req)
                         });
-                    }
+                        let builder = AutoBuilder::new(TokioExecutor::new());
+                        let conn = builder.serve_connection(io, service);
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = conn.as_mut() => {}
+                            _ = wait_shutdown(&mut conn_shutdown) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(HTTP_CONN_SHUTDOWN_GRACE, conn).await;
+                            }
+                        }
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let io = TokioIo::new(stream);
+                        let service = hyper::service::service_fn(move |req| {
+                            app_clone.clone().oneshot(req)
+                        });
+                        let builder = AutoBuilder::new(TokioExecutor::new());
+                        let conn = builder.serve_connection(io, service);
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = conn.as_mut() => {}
+                            _ = wait_shutdown(&mut conn_shutdown) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(HTTP_CONN_SHUTDOWN_GRACE, conn).await;
+                            }
+                        }
+                    });
                 }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
                 }
             }
         }
-    } else {
-        let mut graceful_rx = shutdown_rx.clone();
-        let _ = axum::serve(binding.tcp_listener, app)
-            .with_graceful_shutdown(async move {
-                wait_shutdown(&mut graceful_rx).await;
-            })
-            .await;
     }
 }
 
@@ -259,7 +416,7 @@ fn authenticate_http(
             CallerContext {
                 role: CallerRole::Worker,
                 token_id: None,
-                is_uds: false,
+                transport: CallerTransport::Http,
             }
         } else {
             CallerContext::unauthenticated_http()
@@ -326,7 +483,22 @@ async fn handle_rpc(
         Err(err_resp) => return err_resp.into_response(),
     };
 
-    let resp = dispatch_rpc(&shared, req, &caller).await;
+    // Execute RPC dispatch inside a mutation-tracked spawned task so dropping the HTTP client
+    // connection mid-hook never abandons an in-flight state mutation or bypasses shutdown quiesce.
+    let task_shared = Arc::clone(&shared);
+    let mutation_guard = shared.mutation_tracker.enter();
+    let resp = match tokio::spawn(async move {
+        let _guard = mutation_guard;
+        dispatch_rpc(&task_shared, req, &caller).await
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => RpcResponse::Error {
+            code: "internal_error".to_string(),
+            message: format!("RPC worker task failed: {err}"),
+        },
+    };
     let status = match &resp {
         RpcResponse::Error { code, .. } if code == "unauthorized" => StatusCode::FORBIDDEN,
         _ => StatusCode::OK,
@@ -384,6 +556,109 @@ async fn handle_audit(
     )
     .await;
     (StatusCode::OK, Json(resp)).into_response()
+}
+
+enum AcquireSseItem {
+    Event(Event),
+    ImmediateGranted {
+        event: Event,
+    },
+    QueuedGranted {
+        event: Event,
+        delivery: Arc<GrantDelivery>,
+    },
+}
+
+/// SSE response stream that marks a promoted or freshly-minted immediate lease as delivered ONLY
+/// when Hyper actually polls the `granted` event out of the stream. If the HTTP connection drops
+/// before the terminal `granted` event is yielded, `Drop` spawns a mutation-tracked cleanup task
+/// to cancel the undelivered lease and promote the next waiter.
+struct AcquireSseStream {
+    rx: mpsc::Receiver<AcquireSseItem>,
+    shared: Arc<DaemonShared>,
+    pending_immediate_lease: Option<Lease>,
+}
+
+impl Stream for AcquireSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(AcquireSseItem::Event(ev))) => Poll::Ready(Some(Ok(ev))),
+            Poll::Ready(Some(AcquireSseItem::ImmediateGranted { event })) => {
+                self.pending_immediate_lease = None;
+                Poll::Ready(Some(Ok(event)))
+            }
+            Poll::Ready(Some(AcquireSseItem::QueuedGranted { event, delivery })) => {
+                delivery.mark_delivered();
+                Poll::Ready(Some(Ok(event)))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for AcquireSseStream {
+    fn drop(&mut self) {
+        self.rx.close();
+        let mut undelivered_queued: Vec<Arc<GrantDelivery>> = Vec::new();
+        while let Ok(item) = self.rx.try_recv() {
+            if let AcquireSseItem::QueuedGranted { delivery, .. } = item {
+                undelivered_queued.push(delivery);
+            }
+        }
+        let undelivered_immediate = self.pending_immediate_lease.take();
+
+        for delivery in undelivered_queued {
+            if delivery.mark_failed() {
+                let shared = Arc::clone(&self.shared);
+                let guard = shared.mutation_tracker.enter();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let _reload_guard = shared.reload_gate.read().await;
+                    let _guards = shared.lock_for_target(&delivery.lease.resource).await;
+                    cancel_undelivered_lease_without_promote_locked(
+                        &shared,
+                        &delivery.lease.resource,
+                        &delivery.lease.lease_id,
+                        "SSE stream dropped before queued grant delivery",
+                    )
+                    .await;
+                    let _ = promote_and_notify_locked(&shared, &delivery.lease.resource).await;
+                });
+            }
+        }
+
+        if let Some(lease) = undelivered_immediate {
+            let shared = Arc::clone(&self.shared);
+            let guard = shared.mutation_tracker.enter();
+            tokio::spawn(async move {
+                let _guard = guard;
+                let _reload_guard = shared.reload_gate.read().await;
+                let _guards = shared.lock_for_target(&lease.resource).await;
+                cancel_undelivered_lease_without_promote_locked(
+                    &shared,
+                    &lease.resource,
+                    &lease.lease_id,
+                    "SSE stream dropped before immediate grant delivery",
+                )
+                .await;
+                let _ = promote_and_notify_locked(&shared, &lease.resource).await;
+            });
+        }
+    }
+}
+
+async fn send_sse_bounded<T>(
+    tx: &mpsc::Sender<T>,
+    item: T,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        res = tx.send(item) => res.is_ok(),
+        _ = wait_shutdown(shutdown_rx) => false,
+    }
 }
 
 async fn handle_acquire_stream(
@@ -446,18 +721,31 @@ async fn handle_acquire_stream(
     };
 
     let begin = begin_acquire_locked(&shared, params, &caller, true).await;
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    let (tx, rx) = mpsc::channel::<AcquireSseItem>(4);
+    let mut pending_immediate_lease: Option<Lease> = None;
 
     match begin {
-        BeginAcquireResult::Immediate(resp) => {
-            let event_name = match &resp {
+        BeginAcquireResult::Immediate {
+            response,
+            freshly_minted,
+        } => {
+            let is_granted = matches!(&response, RpcResponse::Granted { .. });
+            let event_name = match &response {
                 RpcResponse::Granted { .. } => "granted",
                 RpcResponse::Busy { .. } => "busy",
                 RpcResponse::Queued { .. } => "queued",
                 _ => "error",
             };
-            let data = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-            let _ = tx.try_send(Ok(Event::default().event(event_name).data(data)));
+            let data = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+            let event = Event::default().event(event_name).data(data);
+            if is_granted {
+                if freshly_minted && let RpcResponse::Granted { lease } = response {
+                    pending_immediate_lease = Some(lease);
+                }
+                let _ = tx.try_send(AcquireSseItem::ImmediateGranted { event });
+            } else {
+                let _ = tx.try_send(AcquireSseItem::Event(event));
+            }
         }
         BeginAcquireResult::QueuedWaiting {
             position,
@@ -469,7 +757,9 @@ async fn handle_acquire_stream(
             let queued_resp = RpcResponse::Queued { position, waiter };
             let queued_json =
                 serde_json::to_string(&queued_resp).unwrap_or_else(|_| "{}".to_string());
-            let _ = tx.try_send(Ok(Event::default().event("queued").data(queued_json)));
+            let _ = tx.try_send(AcquireSseItem::Event(
+                Event::default().event("queued").data(queued_json),
+            ));
 
             let task_shared = Arc::clone(&shared);
             let mut shutdown_rx = shared.shutdown_tx.subscribe();
@@ -492,9 +782,14 @@ async fn handle_acquire_stream(
                                     lease: delivery.lease.clone(),
                                 };
                                 let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-                                if tx.send(Ok(Event::default().event("granted").data(json))).await.is_ok() {
-                                    delivery.mark_delivered();
-                                } else if delivery.mark_failed() {
+                                let item = AcquireSseItem::QueuedGranted {
+                                    event: Event::default().event("granted").data(json),
+                                    delivery: Arc::clone(&delivery),
+                                };
+                                if !send_sse_bounded(&tx, item, &mut shutdown_rx).await
+                                    && delivery.mark_failed()
+                                {
+                                    let _reload_guard = task_shared.reload_gate.read().await;
                                     let _guards = task_shared.lock_for_target(&delivery.lease.resource).await;
                                     cancel_undelivered_lease_without_promote_locked(
                                         &task_shared,
@@ -511,7 +806,11 @@ async fn handle_acquire_stream(
                                     message: reason,
                                 };
                                 let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-                                let _ = tx.send(Ok(Event::default().event("error").data(json))).await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    tx.send(AcquireSseItem::Event(Event::default().event("error").data(json))),
+                                )
+                                .await;
                             }
                             Err(_) => {
                                 let resp = RpcResponse::Error {
@@ -519,7 +818,11 @@ async fn handle_acquire_stream(
                                     message: "daemon closed wait channel".to_string(),
                                 };
                                 let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-                                let _ = tx.send(Ok(Event::default().event("error").data(json))).await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    tx.send(AcquireSseItem::Event(Event::default().event("error").data(json))),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -536,7 +839,12 @@ async fn handle_acquire_stream(
                             message: format!("timed out waiting for resource `{target_name}`"),
                         };
                         let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-                        let _ = tx.send(Ok(Event::default().event("error").data(json))).await;
+                        let _ = send_sse_bounded(
+                            &tx,
+                            AcquireSseItem::Event(Event::default().event("error").data(json)),
+                            &mut shutdown_rx,
+                        )
+                        .await;
                     }
                     _ = tx.closed() => {
                         settle_abandoned_subscriber(
@@ -560,14 +868,22 @@ async fn handle_acquire_stream(
                             message: "daemon shutting down".to_string(),
                         };
                         let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
-                        let _ = tx.send(Ok(Event::default().event("error").data(json))).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            tx.send(AcquireSseItem::Event(Event::default().event("error").data(json))),
+                        )
+                        .await;
                     }
                 }
             });
         }
     }
 
-    let stream = ReceiverStream::new(rx);
+    let stream = AcquireSseStream {
+        rx,
+        shared,
+        pending_immediate_lease,
+    };
     Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
@@ -596,12 +912,24 @@ async fn handle_events(State(shared): State<Arc<DaemonShared>>, headers: HeaderM
                     match res {
                         Ok(ev) => {
                             let json = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                            if tx.send(Ok(Event::default().event("audit").data(json))).await.is_err() {
+                            if !send_sse_bounded(
+                                &tx,
+                                Ok(Event::default().event("audit").data(json)),
+                                &mut shutdown_rx,
+                            )
+                            .await
+                            {
                                 break;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if tx.send(Ok(Event::default().event("resync").data("{}"))).await.is_err() {
+                            if !send_sse_bounded(
+                                &tx,
+                                Ok(Event::default().event("resync").data("{}")),
+                                &mut shutdown_rx,
+                            )
+                            .await
+                            {
                                 break;
                             }
                         }
@@ -622,4 +950,63 @@ async fn handle_events(State(shared): State<Arc<DaemonShared>>, headers: HeaderM
                 .text("keepalive"),
         )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::resolve_runtime_paths;
+    use crate::server::DaemonServer;
+    use axum::body::Body;
+    use governor_core::LeaseMode;
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn sse_drop_before_grant_yield_cancels_undelivered_immediate_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("state").join("sse-drop.sock");
+        let paths = resolve_runtime_paths(Some(&sock), &GovernorConfig::default());
+        let server = DaemonServer::bind(GovernorConfig::default(), paths)
+            .await
+            .unwrap();
+        let shared = server.shared_for_test();
+        let app = build_router(Arc::clone(&shared));
+
+        let acq = RpcRequest::Acquire {
+            resource: "sse-res".into(),
+            owner: "ghost-client".into(),
+            mode: LeaseMode::Exclusive,
+            priority: 0,
+            ttl_secs: Some(300),
+            max_shared_readers: None,
+            command: None,
+            invocation_id: None,
+            try_only: false,
+            meta: BTreeMap::new(),
+            wait: true,
+            wait_timeout_secs: Some(5),
+        };
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/acquire/stream")
+            .header("host", "127.0.0.1:7331")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&acq).unwrap()))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // Drop the SSE response BEFORE polling any event out of the stream!
+        drop(resp);
+
+        // Wait deterministically for the Drop-spawned cleanup task to cancel the undelivered lease.
+        shared.mutation_tracker.wait_idle().await;
+
+        let engine = shared.engine.lock().expect("engine mutex poisoned");
+        let snap = engine.snapshot_for("sse-res").expect("resource exists");
+        assert!(
+            snap.active_leases.is_empty(),
+            "undelivered immediate SSE lease must be cancelled when stream drops before yielding"
+        );
+    }
 }

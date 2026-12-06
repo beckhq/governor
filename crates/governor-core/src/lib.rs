@@ -7,7 +7,7 @@ pub mod secret;
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use config::{
     AuthConfig, AuthTokenConfig, DaemonConfig, GovernorConfig, HooksConfig, HttpConfig, PoolConfig,
-    PoolStrategy, ResourceConfig,
+    PoolStrategy, ResourceConfig, sanitize_toml_error,
 };
 pub use duration::{format_duration_compact, parse_duration_secs};
 pub use protocol::{RpcRequest, RpcResponse};
@@ -86,6 +86,10 @@ pub struct TrackedPgid {
     pub start_time_us: Option<u64>,
     #[serde(default)]
     pub host_id: Option<String>,
+    /// True when attached over a non-local transport (HTTP/HTTPS); the hub must NEVER
+    /// signal a local host PGID for an attachment with `is_remote == true`.
+    #[serde(default)]
+    pub is_remote: bool,
 }
 
 /// An active lease held by a logical owner.
@@ -120,6 +124,9 @@ pub struct Lease {
     pub stall_warned: bool,
     #[serde(default)]
     pub actor_token_id: Option<String>,
+    /// Effective quarantine-on-expire flag captured at grant time for this lease/pool.
+    #[serde(default)]
+    pub quarantine_on_expire: bool,
 }
 
 /// A queued waiter waiting for a resource lease.

@@ -113,6 +113,8 @@ pub struct PoolPolicy {
     pub max_ttl_secs: u64,
     #[serde(default)]
     pub max_shared_readers: Option<usize>,
+    #[serde(default)]
+    pub quarantine_on_expire: bool,
 }
 
 fn default_max_ttl() -> u64 {
@@ -127,6 +129,7 @@ impl Default for PoolPolicy {
             strategy: PoolStrategy::Order,
             max_ttl_secs: default_max_ttl(),
             max_shared_readers: None,
+            quarantine_on_expire: false,
         }
     }
 }
@@ -178,6 +181,15 @@ pub struct EngineState {
     pub counters: BTreeMap<String, u64>,
 }
 
+/// Rollback snapshot capturing all mutable engine state so failed durable persists
+/// restore state, pending audit events, and default policy identically.
+#[derive(Debug, Clone)]
+pub struct EngineRollbackSnapshot {
+    pub state: EngineState,
+    pub events_len: usize,
+    pub default_policy: ResourcePolicy,
+}
+
 /// Pure, deterministic RW-lock queue, TTL lease, pool arbitration, stall tracking,
 /// monotonic counter, and monotonic fencing engine.
 ///
@@ -185,7 +197,7 @@ pub struct EngineState {
 pub struct Engine<C: Clock> {
     clock: C,
     state: EngineState,
-    default_max_ttl_secs: u64,
+    default_policy: ResourcePolicy,
     events: Vec<AuditEvent>,
 }
 
@@ -194,7 +206,7 @@ impl<C: Clock> Engine<C> {
         Self {
             clock,
             state: EngineState::default(),
-            default_max_ttl_secs: 3600,
+            default_policy: ResourcePolicy::default(),
             events: Vec::new(),
         }
     }
@@ -203,7 +215,7 @@ impl<C: Clock> Engine<C> {
         Self {
             clock,
             state,
-            default_max_ttl_secs: 3600,
+            default_policy: ResourcePolicy::default(),
             events: Vec::new(),
         }
     }
@@ -252,7 +264,14 @@ impl<C: Clock> Engine<C> {
     /// queues, pool cursors/LRU timestamps, counters, pending reap obligations, and dirty states.
     pub fn apply_config(&mut self, config: &GovernorConfig) {
         let global_max = config.daemon.max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
-        self.default_max_ttl_secs = global_max;
+        self.default_policy = ResourcePolicy {
+            max_ttl_secs: global_max,
+            max_shared_readers: None,
+            quarantine_on_expire: config.daemon.hooks.postcondition.is_some(),
+            description: None,
+            meta: BTreeMap::new(),
+            idle_warn_after_secs: config.daemon.idle_warn_after_secs,
+        };
 
         // Collect all known resource names: persisted + configured + declared pool members.
         let mut all_resources: std::collections::BTreeSet<String> =
@@ -291,6 +310,7 @@ impl<C: Clock> Engine<C> {
                     .unwrap_or(global_max)
                     .min(MAX_SUPPORTED_TTL_SECS),
                 max_shared_readers: pcfg.max_shared_readers,
+                quarantine_on_expire: config.pool_quarantine_on_expire(pool_name),
             };
             if !entry.policy.members.is_empty() {
                 entry.rr_cursor %= entry.policy.members.len();
@@ -386,11 +406,13 @@ impl<C: Clock> Engine<C> {
 
     /// Returns whether an incoming request for a direct resource would mint a fresh lease immediately
     /// (rather than queueing, failing busy, or returning an idempotent existing lease/waiter).
+    #[allow(clippy::too_many_arguments)]
     pub fn would_grant_fresh(
         &self,
         resource: &str,
         owner: &str,
         invocation_id: Option<&str>,
+        actor_token_id: Option<&str>,
         mode: LeaseMode,
         priority: i32,
         max_shared_readers: Option<usize>,
@@ -404,18 +426,28 @@ impl<C: Clock> Engine<C> {
         if entry.dirty_reason.is_some() || !entry.pending_reap.is_empty() {
             return false;
         }
-        if entry
-            .active_leases
-            .iter()
-            .any(|l| same_caller(&l.owner, l.invocation_id.as_deref(), owner, invocation_id))
-        {
+        if entry.active_leases.iter().any(|l| {
+            same_caller(
+                &l.owner,
+                l.invocation_id.as_deref(),
+                l.actor_token_id.as_deref(),
+                owner,
+                invocation_id,
+                actor_token_id,
+            )
+        }) {
             return false;
         }
-        if entry
-            .queue
-            .iter()
-            .any(|w| same_caller(&w.owner, w.invocation_id.as_deref(), owner, invocation_id))
-        {
+        if entry.queue.iter().any(|w| {
+            same_caller(
+                &w.owner,
+                w.invocation_id.as_deref(),
+                w.actor_token_id.as_deref(),
+                owner,
+                invocation_id,
+                actor_token_id,
+            )
+        }) {
             return false;
         }
         if self.blocked_by_containing_pools(resource, priority) {
@@ -440,15 +472,18 @@ impl<C: Clock> Engine<C> {
             return Ok(Vec::new());
         }
 
-        // Pool-wide idempotency: existing active lease on any member or queued waiter in pool.
+        // Pool-wide idempotency: existing active lease on any member or queued waiter in pool
+        // scoped by (owner, invocation_id, actor_token_id).
         for member in &pool.policy.members {
             if let Some(entry) = self.state.resources.get(member)
                 && entry.active_leases.iter().any(|l| {
                     same_caller(
                         &l.owner,
                         l.invocation_id.as_deref(),
+                        l.actor_token_id.as_deref(),
                         &req.owner,
                         req.invocation_id.as_deref(),
+                        req.actor_token_id.as_deref(),
                     )
                 })
             {
@@ -459,8 +494,10 @@ impl<C: Clock> Engine<C> {
             same_caller(
                 &w.owner,
                 w.invocation_id.as_deref(),
+                w.actor_token_id.as_deref(),
                 &req.owner,
                 req.invocation_id.as_deref(),
+                req.actor_token_id.as_deref(),
             )
         }) {
             return Ok(Vec::new());
@@ -493,6 +530,11 @@ impl<C: Clock> Engine<C> {
             merge_optional_min(req.max_shared_readers, pool.policy.max_shared_readers);
         let mut candidates = Vec::new();
         for member in ordered {
+            // Also ensure a fresh arrival cannot bypass queued waiters in ANY overlapping pool
+            // containing `member` (writer-starvation prevention across overlapping pools).
+            if self.blocked_by_containing_pools(&member, req.priority) {
+                continue;
+            }
             let member_ok = match self.state.resources.get(&member) {
                 Some(entry) => {
                     can_grant_immediately(entry, req.mode, req.priority, effective_max_shared)
@@ -522,6 +564,9 @@ impl<C: Clock> Engine<C> {
     /// Peeks at the highest-priority / earliest-enqueued promotable waiter for `resource`,
     /// arbitrating strictly by `(priority DESC, enqueued_at ASC)` across `resource`'s direct queue
     /// and every pool queue whose member list contains `resource`.
+    ///
+    /// Compares ALL competing queue heads BEFORE filtering by grantability so a blocked higher-priority
+    /// or earlier `Exclusive` writer in one queue is NEVER starved by a newer `Shared` waiter in another.
     pub fn peek_promotable_candidate(&self, resource: &str) -> Option<PromotableCandidate> {
         let entry = self.state.resources.get(resource)?;
         if entry.dirty_reason.is_some() || !entry.pending_reap.is_empty() {
@@ -530,9 +575,7 @@ impl<C: Clock> Engine<C> {
 
         let mut best: Option<PromotableCandidate> = None;
 
-        if let Some(front) = entry.queue.front()
-            && is_waiter_promotable(entry, front)
-        {
+        if let Some(front) = entry.queue.front() {
             best = Some(PromotableCandidate {
                 source: WaiterSource::Direct,
                 waiter: front.clone(),
@@ -546,9 +589,6 @@ impl<C: Clock> Engine<C> {
             let Some(front) = pool.queue.front() else {
                 continue;
             };
-            if !is_waiter_promotable(entry, front) {
-                continue;
-            }
             let cand = PromotableCandidate {
                 source: WaiterSource::Pool(pool_name.clone()),
                 waiter: front.clone(),
@@ -561,7 +601,12 @@ impl<C: Clock> Engine<C> {
             }
         }
 
-        best
+        let winner = best?;
+        if is_waiter_promotable(entry, &winner.waiter) {
+            Some(winner)
+        } else {
+            None
+        }
     }
 
     /// Peeks at the waiter currently eligible for promotion on `resource` (direct or via pool).
@@ -591,6 +636,22 @@ impl<C: Clock> Engine<C> {
             .cloned()
     }
 
+    /// Looks up an active lease by `(resource, owner, actor_token_id)`.
+    pub fn find_lease_by_owner_for_actor(
+        &self,
+        resource: &str,
+        owner: &str,
+        actor_token_id: Option<&str>,
+    ) -> Option<Lease> {
+        self.state
+            .resources
+            .get(resource)?
+            .active_leases
+            .iter()
+            .find(|l| l.owner == owner && l.actor_token_id.as_deref() == actor_token_id)
+            .cloned()
+    }
+
     /// Finds an active lease across all members of `pool` matching `lease_id` and/or `owner`.
     pub fn find_active_lease_in_pool(
         &self,
@@ -617,6 +678,33 @@ impl<C: Clock> Engine<C> {
         None
     }
 
+    /// Finds an active lease across all members of `pool` matching `lease_id`/`owner` AND `actor_token_id`.
+    pub fn find_active_lease_in_pool_for_actor(
+        &self,
+        pool: &str,
+        lease_id: Option<&str>,
+        owner: Option<&str>,
+        actor_token_id: Option<&str>,
+    ) -> Option<(String, Lease)> {
+        let p = self.state.pools.get(pool)?;
+        for member in &p.policy.members {
+            if let Some(entry) = self.state.resources.get(member)
+                && let Some(lease) = entry.active_leases.iter().find(|l| {
+                    l.actor_token_id.as_deref() == actor_token_id
+                        && match (lease_id, owner) {
+                            (Some(lid), Some(own)) => l.lease_id == lid && l.owner == own,
+                            (Some(lid), None) => l.lease_id == lid,
+                            (None, Some(own)) => l.owner == own,
+                            (None, None) => false,
+                        }
+                })
+            {
+                return Some((member.clone(), lease.clone()));
+            }
+        }
+        None
+    }
+
     /// Finds a queued waiter matching `owner` on either a pool or direct resource.
     pub fn find_waiter_by_owner(&self, target: &str, owner: &str) -> Option<Waiter> {
         if let Some(pool) = self.state.pools.get(target) {
@@ -628,6 +716,29 @@ impl<C: Clock> Engine<C> {
             .queue
             .iter()
             .find(|w| w.owner == owner)
+            .cloned()
+    }
+
+    /// Finds a queued waiter matching `(owner, actor_token_id)` on either a pool or direct resource.
+    pub fn find_waiter_by_owner_for_actor(
+        &self,
+        target: &str,
+        owner: &str,
+        actor_token_id: Option<&str>,
+    ) -> Option<Waiter> {
+        if let Some(pool) = self.state.pools.get(target) {
+            return pool
+                .queue
+                .iter()
+                .find(|w| w.owner == owner && w.actor_token_id.as_deref() == actor_token_id)
+                .cloned();
+        }
+        self.state
+            .resources
+            .get(target)?
+            .queue
+            .iter()
+            .find(|w| w.owner == owner && w.actor_token_id.as_deref() == actor_token_id)
             .cloned()
     }
 
@@ -643,15 +754,20 @@ impl<C: Clock> Engine<C> {
             .unwrap_or_default()
     }
 
-    /// Captures a rollback snapshot of engine state and current pending-event watermark.
-    pub fn snapshot_state(&self) -> (EngineState, usize) {
-        (self.state.clone(), self.events.len())
+    /// Captures a complete rollback snapshot of engine state, pending-event watermark, and default policy.
+    pub fn snapshot_state(&self) -> EngineRollbackSnapshot {
+        EngineRollbackSnapshot {
+            state: self.state.clone(),
+            events_len: self.events.len(),
+            default_policy: self.default_policy.clone(),
+        }
     }
 
-    /// Restores engine state and truncates uncommitted audit events after a persistence failure.
-    pub fn restore_state(&mut self, state: EngineState, events_len: usize) {
-        self.state = state;
-        self.events.truncate(events_len);
+    /// Restores engine state, default policy, and pending audit buffer after a persistence failure.
+    pub fn restore_state(&mut self, snapshot: EngineRollbackSnapshot) {
+        self.state = snapshot.state;
+        self.default_policy = snapshot.default_policy;
+        self.events.truncate(snapshot.events_len);
     }
 
     /// Returns all resource names that currently have at least one expired active lease.
@@ -848,7 +964,7 @@ impl<C: Clock> Engine<C> {
             .resources
             .get(&req.resource)
             .map(|entry| entry.policy.max_ttl_secs)
-            .unwrap_or(self.default_max_ttl_secs)
+            .unwrap_or(self.default_policy.max_ttl_secs)
             .min(MAX_SUPPORTED_TTL_SECS);
         if req.ttl_secs == 0 || req.ttl_secs > max_ttl {
             return Err(GovernorError::InvalidTtl(req.ttl_secs, max_ttl));
@@ -922,7 +1038,7 @@ impl<C: Clock> Engine<C> {
         let now = self.clock.now();
         let pool_name = req.resource.clone();
 
-        let (member_idx, pool_len, effective_max_shared) = {
+        let (member_idx, pool_len, effective_max_shared, pool_quarantine) = {
             let pool = self.state.pools.get(&pool_name).ok_or_else(|| {
                 GovernorError::InvalidConfig(format!("unknown pool `{pool_name}`"))
             })?;
@@ -938,26 +1054,32 @@ impl<C: Clock> Engine<C> {
                 })?;
             let eff_max =
                 merge_optional_min(req.max_shared_readers, pool.policy.max_shared_readers);
-            (idx, pool.policy.members.len(), eff_max)
+            (
+                idx,
+                pool.policy.members.len(),
+                eff_max,
+                pool.policy.quarantine_on_expire,
+            )
         };
 
-        let default_max_ttl = self.default_max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
+        let blocked_by_other_pools = self.blocked_by_containing_pools(member, req.priority);
+        let default_policy = self.default_policy.clone();
         let entry = self
             .state
             .resources
             .entry(member.to_string())
             .or_insert_with(|| PersistedResource {
-                policy: ResourcePolicy {
-                    max_ttl_secs: default_max_ttl,
-                    ..ResourcePolicy::default()
-                },
+                policy: default_policy,
                 ..PersistedResource::default()
             });
 
-        if !can_grant_immediately(entry, req.mode, req.priority, effective_max_shared) {
+        if blocked_by_other_pools
+            || !can_grant_immediately(entry, req.mode, req.priority, effective_max_shared)
+        {
             return self.acquire_or_enqueue(req);
         }
 
+        let effective_quarantine = entry.policy.quarantine_on_expire || pool_quarantine;
         let lease = mint_lease(
             entry,
             member,
@@ -971,6 +1093,7 @@ impl<C: Clock> Engine<C> {
             req.invocation_id,
             req.meta,
             req.actor_token_id.clone(),
+            effective_quarantine,
             now,
         )?;
 
@@ -1012,16 +1135,13 @@ impl<C: Clock> Engine<C> {
 
         let now = self.clock.now();
         let blocked_by_pools = self.blocked_by_containing_pools(&req.resource, req.priority);
-        let default_max_ttl = self.default_max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
+        let default_policy = self.default_policy.clone();
         let entry = self
             .state
             .resources
             .entry(req.resource.clone())
             .or_insert_with(|| PersistedResource {
-                policy: ResourcePolicy {
-                    max_ttl_secs: default_max_ttl,
-                    ..ResourcePolicy::default()
-                },
+                policy: default_policy,
                 ..PersistedResource::default()
             });
 
@@ -1034,14 +1154,16 @@ impl<C: Clock> Engine<C> {
             return Err(GovernorError::ResourceDirty(req.resource, reason.clone()));
         }
 
-        // Named-lane idempotency: matches same owner AND same invocation_id (None for Tier 2).
-        // Two concurrent `governor run` calls carry distinct invocation_ids, so they serialize.
+        // Named-lane idempotency: matches same (owner, invocation_id, actor_token_id).
+        // Distinct Worker tokens never collide or share an exclusive lease or waiter.
         if let Some(existing) = entry.active_leases.iter().find(|l| {
             same_caller(
                 &l.owner,
                 l.invocation_id.as_deref(),
+                l.actor_token_id.as_deref(),
                 &req.owner,
                 req.invocation_id.as_deref(),
+                req.actor_token_id.as_deref(),
             )
         }) {
             if existing.expires_at <= now {
@@ -1064,8 +1186,10 @@ impl<C: Clock> Engine<C> {
             same_caller(
                 &w.owner,
                 w.invocation_id.as_deref(),
+                w.actor_token_id.as_deref(),
                 &req.owner,
                 req.invocation_id.as_deref(),
+                req.actor_token_id.as_deref(),
             )
         }) {
             if existing.mode != req.mode {
@@ -1081,6 +1205,7 @@ impl<C: Clock> Engine<C> {
         let can_grant_now = !blocked_by_pools
             && can_grant_immediately(entry, req.mode, req.priority, req.max_shared_readers);
         if can_grant_now {
+            let effective_quarantine = entry.policy.quarantine_on_expire;
             let lease = mint_lease(
                 entry,
                 &req.resource,
@@ -1094,6 +1219,7 @@ impl<C: Clock> Engine<C> {
                 req.invocation_id,
                 req.meta,
                 req.actor_token_id.clone(),
+                effective_quarantine,
                 now,
             )?;
             self.events.push(AuditEvent {
@@ -1164,8 +1290,10 @@ impl<C: Clock> Engine<C> {
                     same_caller(
                         &l.owner,
                         l.invocation_id.as_deref(),
+                        l.actor_token_id.as_deref(),
                         &req.owner,
                         req.invocation_id.as_deref(),
+                        req.actor_token_id.as_deref(),
                     )
                 })
             {
@@ -1191,8 +1319,10 @@ impl<C: Clock> Engine<C> {
                 same_caller(
                     &w.owner,
                     w.invocation_id.as_deref(),
+                    w.actor_token_id.as_deref(),
                     &req.owner,
                     req.invocation_id.as_deref(),
+                    req.actor_token_id.as_deref(),
                 )
             })
         {
@@ -1289,6 +1419,7 @@ impl<C: Clock> Engine<C> {
                 boot_time_secs: None,
                 start_time_us: None,
                 host_id: None,
+                is_remote: false,
             },
         )
     }
@@ -1535,7 +1666,7 @@ impl<C: Clock> Engine<C> {
         Ok((removed, reap_targets))
     }
 
-    /// Promotes the next candidate on `resource` ONLY if it still matches `(source, owner, invocation_id)`
+    /// Promotes the next candidate on `resource` ONLY if it still matches `(source, owner, invocation_id, actor_token_id)`
     /// and is eligible, binding a checked `precondition` hook to the exact waiter subsequently granted.
     ///
     /// Transactional: if minting fails (for example, `FenceExhausted`), queues and state remain untouched.
@@ -1545,13 +1676,20 @@ impl<C: Clock> Engine<C> {
         source: &WaiterSource,
         owner: &str,
         invocation_id: Option<&str>,
+        actor_token_id: Option<&str>,
     ) -> Result<Option<Lease>, GovernorError> {
         let Some(cand) = self.peek_promotable_candidate(resource) else {
             return Ok(None);
         };
         if &cand.source != source
-            || cand.waiter.owner != owner
-            || cand.waiter.invocation_id.as_deref() != invocation_id
+            || !same_caller(
+                &cand.waiter.owner,
+                cand.waiter.invocation_id.as_deref(),
+                cand.waiter.actor_token_id.as_deref(),
+                owner,
+                invocation_id,
+                actor_token_id,
+            )
         {
             return Ok(None);
         }
@@ -1564,25 +1702,25 @@ impl<C: Clock> Engine<C> {
             .expect("resource verified by peek");
         let mut next_entry = entry.clone();
 
-        let (waiter, pool_opt) = match source {
+        let (waiter, pool_opt, pool_quarantine) = match source {
             WaiterSource::Direct => {
                 let w = next_entry.queue.pop_front().expect("direct front verified");
-                (w, None)
+                (w, None, false)
             }
             WaiterSource::Pool(pool_name) => {
-                let w = self
+                let pool = self
                     .state
                     .pools
                     .get(pool_name)
-                    .and_then(|p| p.queue.front())
-                    .cloned()
-                    .expect("pool front verified");
-                (w, Some(pool_name.clone()))
+                    .expect("pool verified by peek");
+                let w = pool.queue.front().cloned().expect("pool front verified");
+                (w, Some(pool_name.clone()), pool.policy.quarantine_on_expire)
             }
         };
 
         let mode = waiter.mode;
-        let actor_token_id = waiter.actor_token_id.clone();
+        let waiter_actor = waiter.actor_token_id.clone();
+        let effective_quarantine = next_entry.policy.quarantine_on_expire || pool_quarantine;
         let lease = mint_lease(
             &mut next_entry,
             resource,
@@ -1595,7 +1733,8 @@ impl<C: Clock> Engine<C> {
             waiter.max_shared_readers,
             waiter.invocation_id,
             waiter.meta,
-            actor_token_id.clone(),
+            waiter_actor.clone(),
+            effective_quarantine,
             now,
         )?;
 
@@ -1630,7 +1769,7 @@ impl<C: Clock> Engine<C> {
             lease_id: Some(lease.lease_id.clone()),
             fence: Some(lease.fence),
             detail: Some(detail),
-            actor_token_id,
+            actor_token_id: waiter_actor,
         });
         Ok(Some(lease))
     }
@@ -1642,13 +1781,13 @@ impl<C: Clock> Engine<C> {
         owner: &str,
         invocation_id: Option<&str>,
     ) -> Result<Option<Lease>, GovernorError> {
-        self.promote_specific_candidate(resource, &WaiterSource::Direct, owner, invocation_id)
+        self.promote_specific_candidate(resource, &WaiterSource::Direct, owner, invocation_id, None)
     }
 
     /// Promotes all currently eligible waiters for `resource`, arbitrating across `resource`'s
     /// direct queue and any containing pool queues. Transactional on error (e.g. `FenceExhausted`).
     pub fn promote_resource(&mut self, resource: &str) -> Result<Vec<Lease>, GovernorError> {
-        let (prev_state, prev_events) = self.snapshot_state();
+        let prev = self.snapshot_state();
         let mut promoted = Vec::new();
         while let Some(cand) = self.peek_promotable_candidate(resource) {
             let mode = cand.waiter.mode;
@@ -1657,6 +1796,7 @@ impl<C: Clock> Engine<C> {
                 &cand.source,
                 &cand.waiter.owner,
                 cand.waiter.invocation_id.as_deref(),
+                cand.waiter.actor_token_id.as_deref(),
             ) {
                 Ok(Some(lease)) => {
                     promoted.push(lease);
@@ -1666,7 +1806,7 @@ impl<C: Clock> Engine<C> {
                 }
                 Ok(None) => break,
                 Err(err) => {
-                    self.restore_state(prev_state, prev_events);
+                    self.restore_state(prev);
                     return Err(err);
                 }
             }
@@ -1702,6 +1842,60 @@ impl<C: Clock> Engine<C> {
         owner: &str,
         invocation_id: Option<&str>,
     ) -> Result<Waiter, GovernorError> {
+        self.cancel_waiter_filtered_without_promote(
+            target,
+            owner,
+            invocation_id,
+            false,
+            None,
+            false,
+        )
+    }
+
+    /// Removes a queued waiter matching exact `(target, owner, invocation_id, actor_token_id)`.
+    pub fn cancel_waiter_by_key_without_promote(
+        &mut self,
+        target: &str,
+        owner: &str,
+        invocation_id: Option<&str>,
+        actor_token_id: Option<&str>,
+    ) -> Result<Waiter, GovernorError> {
+        self.cancel_waiter_filtered_without_promote(
+            target,
+            owner,
+            invocation_id,
+            true,
+            actor_token_id,
+            true,
+        )
+    }
+
+    /// Removes a queued waiter matching `(target, owner, actor_token_id)` regardless of `invocation_id`.
+    pub fn cancel_waiter_by_owner_for_actor_without_promote(
+        &mut self,
+        target: &str,
+        owner: &str,
+        actor_token_id: Option<&str>,
+    ) -> Result<Waiter, GovernorError> {
+        self.cancel_waiter_filtered_without_promote(
+            target,
+            owner,
+            None,
+            false,
+            actor_token_id,
+            true,
+        )
+    }
+
+    fn cancel_waiter_filtered_without_promote(
+        &mut self,
+        target: &str,
+        owner: &str,
+        invocation_id: Option<&str>,
+        exact_invocation: bool,
+        actor_token_id: Option<&str>,
+        match_actor: bool,
+    ) -> Result<Waiter, GovernorError> {
         let now = self.clock.now();
         let queue = if let Some(pool) = self.state.pools.get_mut(target) {
             &mut pool.queue
@@ -1716,9 +1910,23 @@ impl<C: Clock> Engine<C> {
 
         let idx = queue
             .iter()
-            .position(|w| match invocation_id {
-                Some(inv) => w.owner == owner && w.invocation_id.as_deref() == Some(inv),
-                None => w.owner == owner,
+            .position(|w| {
+                let owner_match = if exact_invocation {
+                    w.owner == owner && w.invocation_id.as_deref() == invocation_id
+                } else {
+                    match invocation_id {
+                        Some(inv) => w.owner == owner && w.invocation_id.as_deref() == Some(inv),
+                        None => w.owner == owner,
+                    }
+                };
+                if !owner_match {
+                    return false;
+                }
+                if match_actor {
+                    w.actor_token_id.as_deref() == actor_token_id
+                } else {
+                    true
+                }
             })
             .ok_or_else(|| GovernorError::WaiterNotFound(owner.into(), target.into()))?;
 
@@ -1842,7 +2050,9 @@ impl<C: Clock> Engine<C> {
             });
         }
 
-        if removed.mode == LeaseMode::Exclusive && entry.policy.quarantine_on_expire {
+        if removed.mode == LeaseMode::Exclusive
+            && (removed.quarantine_on_expire || entry.policy.quarantine_on_expire)
+        {
             entry.dirty_reason = Some(
                 reason
                     .clone()
@@ -1875,16 +2085,13 @@ impl<C: Clock> Engine<C> {
         fence: Option<FenceToken>,
     ) {
         let now = self.clock.now();
-        let default_max_ttl = self.default_max_ttl_secs.min(MAX_SUPPORTED_TTL_SECS);
+        let default_policy = self.default_policy.clone();
         let entry = self
             .state
             .resources
             .entry(resource.to_string())
             .or_insert_with(|| PersistedResource {
-                policy: ResourcePolicy {
-                    max_ttl_secs: default_max_ttl,
-                    ..ResourcePolicy::default()
-                },
+                policy: default_policy,
                 ..PersistedResource::default()
             });
         entry.dirty_reason = Some(reason.clone());
@@ -1945,10 +2152,12 @@ impl<C: Clock> Engine<C> {
         entry.active_leases = still_active;
 
         if !expired_here.is_empty() {
-            let mut expired_exclusive = false;
+            let mut should_quarantine = false;
             for lease in &expired_here {
-                if lease.mode == LeaseMode::Exclusive {
-                    expired_exclusive = true;
+                if lease.mode == LeaseMode::Exclusive
+                    && (lease.quarantine_on_expire || entry.policy.quarantine_on_expire)
+                {
+                    should_quarantine = true;
                 }
                 let reap_targets = collect_tracked_pgids(lease);
                 if !reap_targets.is_empty() {
@@ -1971,7 +2180,7 @@ impl<C: Clock> Engine<C> {
                     actor_token_id: None,
                 });
             }
-            if expired_exclusive && entry.policy.quarantine_on_expire {
+            if should_quarantine {
                 entry.dirty_reason =
                     Some("exclusive lease expired without passing postcondition".to_string());
             }
@@ -2175,10 +2384,12 @@ fn merge_optional_min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
 fn same_caller(
     existing_owner: &str,
     existing_inv: Option<&str>,
+    existing_actor: Option<&str>,
     req_owner: &str,
     req_inv: Option<&str>,
+    req_actor: Option<&str>,
 ) -> bool {
-    existing_owner == req_owner && existing_inv == req_inv
+    existing_owner == req_owner && existing_inv == req_inv && existing_actor == req_actor
 }
 
 pub fn collect_tracked_pgids(lease: &Lease) -> Vec<TrackedPgid> {
@@ -2195,6 +2406,7 @@ pub fn collect_tracked_pgids(lease: &Lease) -> Vec<TrackedPgid> {
             boot_time_secs: None,
             start_time_us: None,
             host_id: None,
+            is_remote: false,
         })
         .collect()
 }
@@ -2344,6 +2556,7 @@ fn mint_lease(
     invocation_id: Option<String>,
     meta: BTreeMap<String, String>,
     actor_token_id: Option<String>,
+    quarantine_on_expire: bool,
     now: DateTime<Utc>,
 ) -> Result<Lease, GovernorError> {
     let next_fence = entry
@@ -2384,6 +2597,7 @@ fn mint_lease(
         last_activity_at: Some(now),
         stall_warned: false,
         actor_token_id,
+        quarantine_on_expire,
     };
     entry.active_leases.push(lease.clone());
     Ok(lease)
@@ -3131,5 +3345,253 @@ mod tests {
             engine.next_counter("maxed", 1).unwrap_err(),
             GovernorError::CounterOverflow("maxed".into())
         );
+    }
+
+    #[test]
+    fn actor_token_isolation_prevents_cross_actor_idempotent_lease_theft() {
+        let mut engine = Engine::new(clock());
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [pools.gpus]
+            members = ["gpu-0"]
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg);
+
+        // Direct resource: worker-a acquires "db" as owner="lane-1".
+        let mut r_a = req("db", "lane-1", LeaseMode::Exclusive);
+        r_a.actor_token_id = Some("worker-a".into());
+        let lease_a = match engine.acquire_or_enqueue(r_a).unwrap() {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant for worker-a, got {other:?}"),
+        };
+
+        // worker-b with the EXACT SAME owner="lane-1" must NOT receive worker-a's lease!
+        let mut r_b = req("db", "lane-1", LeaseMode::Exclusive);
+        r_b.actor_token_id = Some("worker-b".into());
+        assert!(matches!(
+            engine.acquire_or_enqueue(r_b).unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+
+        // Same actor (worker-a) retrying IS still idempotent.
+        let mut r_a_retry = req("db", "lane-1", LeaseMode::Exclusive);
+        r_a_retry.actor_token_id = Some("worker-a".into());
+        assert!(matches!(
+            engine.acquire_or_enqueue(r_a_retry).unwrap(),
+            AcquireOutcome::Granted {
+                lease,
+                freshly_minted: false,
+            } if lease.lease_id == lease_a.lease_id
+        ));
+
+        // Pool resource: worker-a acquires pool "gpus" as owner="lane-1".
+        let mut p_a = req("gpus", "lane-1", LeaseMode::Exclusive);
+        p_a.actor_token_id = Some("worker-a".into());
+        assert!(matches!(
+            engine.acquire_or_enqueue(p_a).unwrap(),
+            AcquireOutcome::Granted { .. }
+        ));
+
+        // worker-b on pool "gpus" with owner="lane-1" must queue instead of stealing!
+        let mut p_b = req("gpus", "lane-1", LeaseMode::Exclusive);
+        p_b.actor_token_id = Some("worker-b".into());
+        assert!(matches!(
+            engine.acquire_or_enqueue(p_b).unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn global_postcondition_and_overlapping_pools_quarantine_implicit_and_pooled_leases() {
+        let clk = clock();
+        let mut engine = Engine::new(clk.clone());
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [daemon]
+            idle_warn_after = "45s"
+
+            [daemon.hooks]
+            postcondition = "true"
+
+            [pools.pool-strict]
+            members = ["gpu-0"]
+            [pools.pool-strict.hooks]
+            postcondition = "true"
+
+            [pools.pool-plain]
+            members = ["gpu-0"]
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg);
+
+        // Implicit (unconfigured) resource inherits global postcondition quarantine & idle_warn_after.
+        let mut r_adhoc = req("adhoc-res", "w1", LeaseMode::Exclusive);
+        r_adhoc.ttl_secs = 10;
+        let adhoc_lease = match engine.acquire_or_enqueue(r_adhoc).unwrap() {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert!(adhoc_lease.quarantine_on_expire);
+
+        clk.advance(Duration::seconds(11));
+        let (expired, _) = engine.expire_stale();
+        assert_eq!(expired.len(), 1);
+        assert!(
+            engine
+                .snapshot_for("adhoc-res")
+                .unwrap()
+                .dirty_reason
+                .is_some(),
+            "implicit resource with global postcondition must quarantine on expiry"
+        );
+
+        // Now test overlapping pools without global postcondition: pool-strict has postcondition,
+        // pool-plain does not, both contain gpu-0 -> acquiring gpu-0 via pool-plain STILL quarantines!
+        let cfg2 = GovernorConfig::from_toml_str(
+            r#"
+            [pools.pool-strict]
+            members = ["gpu-0"]
+            [pools.pool-strict.hooks]
+            postcondition = "true"
+
+            [pools.pool-plain]
+            members = ["gpu-0"]
+            "#,
+        )
+        .unwrap();
+        let mut engine2 = Engine::new(clk.clone());
+        engine2.apply_config(&cfg2);
+        let mut r_pool = req("pool-plain", "w2", LeaseMode::Exclusive);
+        r_pool.ttl_secs = 10;
+        let pool_lease = match engine2.acquire_or_enqueue(r_pool).unwrap() {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant, got {other:?}"),
+        };
+        assert!(pool_lease.quarantine_on_expire);
+        clk.advance(Duration::seconds(11));
+        engine2.expire_stale();
+        assert!(
+            engine2
+                .snapshot_for("gpu-0")
+                .unwrap()
+                .dirty_reason
+                .is_some(),
+            "overlapping pool member must quarantine on expiry"
+        );
+    }
+
+    #[test]
+    fn overlapping_direct_and_pool_queues_do_not_starve_exclusive_writer() {
+        let clk = clock();
+        let mut engine = Engine::new(clk.clone());
+        let cfg = GovernorConfig::from_toml_str(
+            r#"
+            [pools.gpus]
+            members = ["gpu-0"]
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg);
+
+        // Direction 1: Shared reader holds gpu-0; direct exclusive writer enqueues at t=1;
+        // newer pool shared reader at t=2 MUST NOT bypass the direct exclusive writer!
+        let reader1 = match engine
+            .acquire_or_enqueue(req("gpu-0", "r1", LeaseMode::Shared))
+            .unwrap()
+        {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected shared grant, got {other:?}"),
+        };
+        clk.advance(Duration::seconds(1));
+        assert!(matches!(
+            engine
+                .acquire_or_enqueue(req("gpu-0", "direct-writer", LeaseMode::Exclusive))
+                .unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+        clk.advance(Duration::seconds(1));
+        assert!(matches!(
+            engine
+                .acquire_or_enqueue(req("gpus", "pool-reader", LeaseMode::Shared))
+                .unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+        // peek_promotable_candidate must return None (direct-writer is ahead but blocked by r1;
+        // pool-reader must NOT jump ahead!).
+        assert!(engine.peek_promotable_candidate("gpu-0").is_none());
+
+        // Releasing r1 must promote direct-writer first, NOT pool-reader!
+        let promoted = engine.release("gpu-0", &reader1.lease_id, None).unwrap();
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].owner, "direct-writer");
+
+        // Clean up for Direction 2.
+        let promoted2 = engine
+            .release("gpu-0", &promoted[0].lease_id, None)
+            .unwrap();
+        assert_eq!(promoted2.len(), 1);
+        assert_eq!(promoted2[0].owner, "pool-reader");
+
+        // Direction 2: pool-reader currently holds gpu-0 (Shared). Pool exclusive writer enqueues
+        // at t=3; newer direct shared reader at t=4 MUST NOT bypass the pool exclusive writer!
+        clk.advance(Duration::seconds(1));
+        assert!(matches!(
+            engine
+                .acquire_or_enqueue(req("gpus", "pool-writer", LeaseMode::Exclusive))
+                .unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+        clk.advance(Duration::seconds(1));
+        assert!(matches!(
+            engine
+                .acquire_or_enqueue(req("gpu-0", "direct-reader", LeaseMode::Shared))
+                .unwrap(),
+            AcquireOutcome::Queued { position: 0, .. }
+        ));
+        assert!(engine.peek_promotable_candidate("gpu-0").is_none());
+
+        let promoted3 = engine
+            .release("gpu-0", &promoted2[0].lease_id, None)
+            .unwrap();
+        assert_eq!(promoted3.len(), 1);
+        assert_eq!(promoted3[0].owner, "pool-writer");
+    }
+
+    #[test]
+    fn rollback_snapshot_restores_default_policy() {
+        let mut engine = Engine::new(clock());
+        let cfg1 = GovernorConfig::from_toml_str(
+            r#"
+            [daemon]
+            max_ttl = "600s"
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg1);
+
+        let snap = engine.snapshot_state();
+        let cfg2 = GovernorConfig::from_toml_str(
+            r#"
+            [daemon]
+            max_ttl = "120s"
+            [daemon.hooks]
+            postcondition = "true"
+            "#,
+        )
+        .unwrap();
+        engine.apply_config(&cfg2);
+        engine.restore_state(snap);
+
+        // Implicit resource created after rollback must use cfg1's default_policy (max_ttl=600, no quarantine).
+        let mut r = req("brand-new", "w1", LeaseMode::Exclusive);
+        r.ttl_secs = 300;
+        let lease = match engine.acquire_or_enqueue(r).unwrap() {
+            AcquireOutcome::Granted { lease, .. } => lease,
+            other => panic!("expected grant with rolled-back 600s max_ttl, got {other:?}"),
+        };
+        assert!(!lease.quarantine_on_expire);
     }
 }

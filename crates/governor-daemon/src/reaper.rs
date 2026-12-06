@@ -139,6 +139,7 @@ pub fn capture_tracked_pgid_with_host(pgid: i32, host_id: Option<String>) -> Tra
         boot_time_secs: current_boot_time_secs(),
         start_time_us: process_start_time_us(pgid),
         host_id,
+        is_remote: false,
     }
 }
 
@@ -152,6 +153,55 @@ pub fn validate_pgid_attachment(
     start_time_us: Option<u64>,
 ) -> Result<TrackedPgid, String> {
     validate_pgid_attachment_for_host(pgid, boot_time_secs, start_time_us, None, None)
+}
+
+/// Validates a client-supplied PGID attachment using the trusted server-side transport:
+/// - `CallerTransport::Http`: ALWAYS treated as a remote host (`is_remote = true`). Never probes
+///   local `/proc`/sysctl and never allows a remote caller to attach a local-reapable PGID even if
+///   they omit `host_id` or forge `local_host_id`.
+/// - `CallerTransport::Uds`: ALWAYS treated as the local host (`is_remote = false`, `host_id =
+///   local_host_id`) with strict boot-time and exact live leader start-time verification.
+pub fn validate_pgid_attachment_for_transport(
+    pgid: i32,
+    boot_time_secs: Option<u64>,
+    start_time_us: Option<u64>,
+    client_host_id: Option<String>,
+    local_host_id: Option<&str>,
+    transport: crate::auth::CallerTransport,
+    actor_token_id: Option<&str>,
+) -> Result<TrackedPgid, String> {
+    match transport {
+        crate::auth::CallerTransport::Http => {
+            if pgid <= 1 {
+                return Err(format!("unsafe target PGID `{pgid}`"));
+            }
+            let normalized_remote_host = match client_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ch) if Some(ch) != local_host_id => ch.to_string(),
+                Some(ch) => format!("remote:{ch}"),
+                None => match actor_token_id {
+                    Some(tid) => format!("remote:token:{tid}"),
+                    None => "remote:http".to_string(),
+                },
+            };
+            Ok(TrackedPgid {
+                pgid,
+                boot_time_secs,
+                start_time_us,
+                host_id: Some(normalized_remote_host),
+                is_remote: true,
+            })
+        }
+        crate::auth::CallerTransport::Uds => validate_local_pgid_attachment(
+            pgid,
+            boot_time_secs,
+            start_time_us,
+            local_host_id.map(str::to_string),
+        ),
+    }
 }
 
 /// Validates a client-supplied PGID attachment with host-awareness:
@@ -178,9 +228,24 @@ pub fn validate_pgid_attachment_for_host(
             boot_time_secs,
             start_time_us,
             host_id: client_host_id,
+            is_remote: true,
         });
     }
 
+    validate_local_pgid_attachment(
+        pgid,
+        boot_time_secs,
+        start_time_us,
+        client_host_id.or_else(|| local_host_id.map(str::to_string)),
+    )
+}
+
+fn validate_local_pgid_attachment(
+    pgid: i32,
+    boot_time_secs: Option<u64>,
+    start_time_us: Option<u64>,
+    host_id: Option<String>,
+) -> Result<TrackedPgid, String> {
     if !is_safe_target_pgid(pgid) {
         return Err(format!("unsafe target PGID `{pgid}`"));
     }
@@ -206,7 +271,8 @@ pub fn validate_pgid_attachment_for_host(
         pgid,
         boot_time_secs: Some(boot_time_secs.unwrap_or(now_boot)),
         start_time_us: Some(start_time_us.unwrap_or(live_start)),
-        host_id: client_host_id.or_else(|| local_host_id.map(str::to_string)),
+        host_id,
+        is_remote: false,
     })
 }
 
@@ -267,17 +333,25 @@ pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapRe
     reap_tracked_pgid_for_host(tracked, grace, None).await
 }
 
-/// Host-aware variant of [`reap_tracked_pgid`]: never signals a PGID tagged with a different
-/// `host_id` than `local_host_id` (marking `skipped_remote_host = true` instead).
+/// Host-aware variant of [`reap_tracked_pgid`]: never signals a remote PGID (`is_remote`,
+/// `remote:*` host tag, or different `host_id` than `local_host_id`), marking
+/// `skipped_remote_host = true` instead.
 pub async fn reap_tracked_pgid_for_host(
     tracked: &TrackedPgid,
     grace: Duration,
     local_host_id: Option<&str>,
 ) -> ReapResult {
     let pgid = tracked.pgid;
-    if let (Some(tracked_host), Some(local_host)) = (tracked.host_id.as_deref(), local_host_id)
-        && tracked_host != local_host
-    {
+    let is_remote = tracked.is_remote
+        || tracked
+            .host_id
+            .as_deref()
+            .is_some_and(|h| h.starts_with("remote:"))
+        || matches!(
+            (tracked.host_id.as_deref(), local_host_id),
+            (Some(tracked_host), Some(local_host)) if tracked_host != local_host
+        );
+    if is_remote {
         return ReapResult {
             pgid,
             rejected_unsafe: false,
@@ -668,6 +742,7 @@ mod tests {
             boot_time_secs: Some(1_000_000), // definitely not current host boot time
             start_time_us: Some(12345),
             host_id: None,
+            is_remote: false,
         };
         let res = reap_tracked_pgid(&stale, Duration::from_millis(10)).await;
         assert!(res.rejected_stale_identity);
@@ -681,6 +756,7 @@ mod tests {
             boot_time_secs: Some(12345),
             start_time_us: Some(67890),
             host_id: Some("worker-host-b".to_string()),
+            is_remote: true,
         };
         let res =
             reap_tracked_pgid_for_host(&remote, Duration::from_millis(10), Some("hub-host-a"))
@@ -692,6 +768,45 @@ mod tests {
         assert!(!res.rejected_unsafe);
     }
 
+    #[tokio::test]
+    async fn http_transport_always_marks_pgid_remote_and_never_probes_local_host() {
+        // Even if the HTTP caller omits host_id and timestamps or spoofs the hub's own host_id,
+        // the hub must NEVER probe local processes or mark it local-reapable.
+        let omitted = validate_pgid_attachment_for_transport(
+            999_999,
+            None,
+            None,
+            None,
+            Some("hub-host-a"),
+            crate::auth::CallerTransport::Http,
+            Some("worker-1"),
+        )
+        .expect("HTTP attachment should record remote metadata without local probing");
+        assert!(omitted.is_remote);
+        assert_eq!(omitted.host_id.as_deref(), Some("remote:token:worker-1"));
+
+        let spoofed = validate_pgid_attachment_for_transport(
+            999_999,
+            None,
+            None,
+            Some("hub-host-a".to_string()),
+            Some("hub-host-a"),
+            crate::auth::CallerTransport::Http,
+            Some("worker-1"),
+        )
+        .expect("HTTP attachment with spoofed local host_id must still be forced remote");
+        assert!(spoofed.is_remote);
+        assert_eq!(spoofed.host_id.as_deref(), Some("remote:hub-host-a"));
+
+        // Reaping must skip without ever signalling or probing local OS state.
+        let reap_res =
+            reap_tracked_pgid_for_host(&spoofed, Duration::from_millis(10), Some("hub-host-a"))
+                .await;
+        assert!(reap_res.skipped_remote_host);
+        assert!(!reap_res.sent_sigterm);
+        assert!(!reap_res.sent_sigkill);
+    }
+
     #[test]
     fn verify_tracked_identity_rejects_missing_anchors_and_boot_mismatch() {
         let missing = TrackedPgid {
@@ -699,6 +814,7 @@ mod tests {
             boot_time_secs: None,
             start_time_us: None,
             host_id: None,
+            is_remote: false,
         };
         assert_eq!(
             verify_tracked_identity(&missing),
@@ -710,6 +826,7 @@ mod tests {
             boot_time_secs: current_boot_time_secs(),
             start_time_us: None,
             host_id: None,
+            is_remote: false,
         };
         assert_eq!(
             verify_tracked_identity(&partial),
@@ -721,6 +838,7 @@ mod tests {
             boot_time_secs: Some(1_000_000),
             start_time_us: Some(12345),
             host_id: None,
+            is_remote: false,
         };
         assert_eq!(verify_tracked_identity(&wrong_boot), IdentityVerdict::Stale);
     }
@@ -752,6 +870,7 @@ mod tests {
             boot_time_secs: None,
             start_time_us: None,
             host_id: None,
+            is_remote: false,
         };
         let res_unanchored = reap_tracked_pgid(&unanchored, Duration::from_millis(10)).await;
         assert!(res_unanchored.rejected_unverifiable_identity);
@@ -764,6 +883,7 @@ mod tests {
             boot_time_secs: real.boot_time_secs,
             start_time_us: real.start_time_us.map(|t| t.saturating_add(1)),
             host_id: None,
+            is_remote: false,
         };
         let res_drifted = reap_tracked_pgid(&drifted, Duration::from_millis(10)).await;
         assert!(res_drifted.rejected_stale_identity);

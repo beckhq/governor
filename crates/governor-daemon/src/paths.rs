@@ -61,7 +61,11 @@ pub fn load_config(
             DaemonError::Config(format!("failed to read `{}`: {e}", expanded.display()))
         })?;
         let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
-            DaemonError::Config(format!("invalid TOML in `{}`: {e}", expanded.display()))
+            DaemonError::Config(format!(
+                "invalid TOML in `{}`: {}",
+                expanded.display(),
+                governor_core::sanitize_toml_error(&raw, &e)
+            ))
         })?;
         cfg.validate().map_err(|e| {
             DaemonError::Config(format!("invalid config in `{}`: {e}", expanded.display()))
@@ -75,7 +79,11 @@ pub fn load_config(
             DaemonError::Config(format!("failed to read `{}`: {e}", local.display()))
         })?;
         let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
-            DaemonError::Config(format!("invalid TOML in `{}`: {e}", local.display()))
+            DaemonError::Config(format!(
+                "invalid TOML in `{}`: {}",
+                local.display(),
+                governor_core::sanitize_toml_error(&raw, &e)
+            ))
         })?;
         cfg.validate().map_err(|e| {
             DaemonError::Config(format!("invalid config in `{}`: {e}", local.display()))
@@ -89,7 +97,11 @@ pub fn load_config(
             DaemonError::Config(format!("failed to read `{}`: {e}", user_cfg.display()))
         })?;
         let cfg = GovernorConfig::from_toml_str(&raw).map_err(|e| {
-            DaemonError::Config(format!("invalid TOML in `{}`: {e}", user_cfg.display()))
+            DaemonError::Config(format!(
+                "invalid TOML in `{}`: {}",
+                user_cfg.display(),
+                governor_core::sanitize_toml_error(&raw, &e)
+            ))
         })?;
         cfg.validate().map_err(|e| {
             DaemonError::Config(format!("invalid config in `{}`: {e}", user_cfg.display()))
@@ -231,5 +243,33 @@ mod tests {
 
         let missing = dir.path().join("missing.toml");
         assert!(load_config(Some(&missing)).is_err());
+    }
+
+    #[test]
+    fn toml_parse_error_redacts_inline_secret_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("governor.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+[[auth.tokens]]
+id = "ci"
+role = "admin"
+token = "gov_SECRET_CANARY_123"
+bad_field = [1, 2
+"#,
+        )
+        .unwrap();
+
+        let err = load_config(Some(&cfg_path)).unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("gov_SECRET_CANARY_123"),
+            "TOML error leaked secret value: {rendered}"
+        );
+        assert!(
+            rendered.contains("line "),
+            "TOML error should still report line/col location: {rendered}"
+        );
     }
 }

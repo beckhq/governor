@@ -1,4 +1,4 @@
-use crate::reaper::reap_pgid;
+use crate::reaper::{is_safe_target_pgid, reap_pgid};
 use governor_core::{FenceToken, LeaseMode, sanitize_meta_key, validate_meta_keys};
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -178,6 +178,40 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
         }
     });
 
+    // Cancellation-safety drop guard: if the enclosing future is ever dropped mid-execution
+    // (for example on connection abort), immediately abort pipe tasks and kill the isolated PGID
+    // so no orphan hook subprocess survives past daemon shutdown or StateDirLock release.
+    struct HookCancelGuard {
+        pgid: Option<i32>,
+        stdout_abort: tokio::task::AbortHandle,
+        stderr_abort: tokio::task::AbortHandle,
+        armed: bool,
+    }
+    impl Drop for HookCancelGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.stdout_abort.abort();
+            self.stderr_abort.abort();
+            #[cfg(unix)]
+            if let Some(pgid) = self.pgid
+                && is_safe_target_pgid(pgid)
+            {
+                // SAFETY: `pgid` was isolated via `setpgid(0, 0)` and checked `> 1 && != self`.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let mut cancel_guard = HookCancelGuard {
+        pgid: child_pgid,
+        stdout_abort: stdout_task.abort_handle(),
+        stderr_abort: stderr_task.abort_handle(),
+        armed: true,
+    };
+
     // Apply a single unified deadline across BOTH child exit AND pipe draining so a hook that
     // backgrounds a subprocess inheriting stdout/stderr (`sleep 3600 & exit 0`) cannot hang.
     let deadline = tokio::time::Instant::now() + timeout;
@@ -191,6 +225,7 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
 
     match completion {
         Ok(Ok((status, stdout, stderr))) => {
+            cancel_guard.armed = false;
             let code = status.code();
             let detail = summarize_output(&stdout, &stderr, code);
             HookOutcome {
@@ -206,6 +241,7 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
             if let Some(pgid) = child_pgid {
                 let _ = reap_pgid(pgid, Duration::from_secs(2)).await;
             }
+            cancel_guard.armed = false;
             HookOutcome {
                 success: false,
                 exit_code: None,
@@ -220,6 +256,7 @@ pub async fn run_hook(command: &str, ctx: &HookContext, timeout: Duration) -> Ho
             stdout_task.abort();
             stderr_task.abort();
             let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            cancel_guard.armed = false;
             HookOutcome {
                 success: false,
                 exit_code: None,

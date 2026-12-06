@@ -304,7 +304,7 @@ impl DaemonClient {
                 }
 
                 let mut stream = resp.bytes_stream();
-                let mut buf = String::new();
+                let mut buf: Vec<u8> = Vec::new();
                 let mut saw_queued = false;
 
                 loop {
@@ -340,13 +340,19 @@ impl DaemonClient {
                     let chunk = chunk_res.map_err(|e| {
                         DaemonError::Protocol(format!("SSE stream read error: {e}"))
                     })?;
-                    buf.push_str(&String::from_utf8_lossy(&chunk));
+                    if buf.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+                        return Err(DaemonError::Protocol(
+                            "SSE acquire buffer exceeded 4 MiB limit".to_string(),
+                        ));
+                    }
+                    buf.extend_from_slice(&chunk);
 
-                    while let Some((event_block, rest)) = split_sse_event(&buf) {
-                        let block_owned = event_block.to_string();
-                        buf = rest.to_string();
+                    while let Some(block_bytes) = drain_next_sse_event_bytes(&mut buf) {
+                        let block = std::str::from_utf8(&block_bytes).map_err(|e| {
+                            DaemonError::Protocol(format!("invalid UTF-8 in SSE event: {e}"))
+                        })?;
 
-                        if let Some(data_payload) = parse_sse_data(&block_owned) {
+                        if let Some(data_payload) = parse_sse_data(block) {
                             let parsed: RpcResponse = serde_json::from_str(&data_payload)?;
                             match parsed {
                                 RpcResponse::Queued { position, .. } => {
@@ -369,14 +375,31 @@ impl DaemonClient {
     }
 }
 
-fn split_sse_event(buf: &str) -> Option<(&str, &str)> {
-    if let Some(idx) = buf.find("\n\n") {
-        return Some((&buf[..idx], &buf[idx + 2..]));
-    }
-    if let Some(idx) = buf.find("\r\n\r\n") {
-        return Some((&buf[..idx], &buf[idx + 4..]));
-    }
-    None
+const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Splits and drains the earliest complete SSE event block delimited by `\n\n` or `\r\n\r\n`
+/// from a raw byte buffer, preserving multibyte UTF-8 sequences split across TCP chunks.
+fn drain_next_sse_event_bytes(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+    let crlf = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4));
+    let (idx, delim_len) = match (lf, crlf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let block = buf[..idx].to_vec();
+    buf.drain(..idx + delim_len);
+    Some(block)
 }
 
 fn parse_sse_data(block: &str) -> Option<String> {
@@ -466,4 +489,44 @@ pub fn spawn_detached_daemon(
         .spawn()
         .map_err(|e| DaemonError::Protocol(format!("failed to spawn daemon: {e}")))?;
     Ok(child.id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_byte_framing_preserves_multibyte_utf8_split_across_chunks() {
+        // 4-byte UTF-8 sequence for "🔥" (F0 9F 94 A5) split right in the middle across chunks.
+        let payload = "event: granted\ndata: {\"msg\":\"ok 🔥 done\"}\n\n";
+        let raw = payload.as_bytes();
+        let split_at = payload.find('🔥').expect("emoji index") + 2;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&raw[..split_at]);
+        assert!(drain_next_sse_event_bytes(&mut buf).is_none());
+
+        buf.extend_from_slice(&raw[split_at..]);
+        let block = drain_next_sse_event_bytes(&mut buf).expect("complete SSE block");
+        let text = std::str::from_utf8(&block).expect("valid UTF-8 after reassembly");
+        let data = parse_sse_data(text).expect("data field");
+        assert_eq!(data, "{\"msg\":\"ok 🔥 done\"}");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn sse_byte_framing_handles_crlf_and_lf_in_order() {
+        let mut buf = b"data: first\r\n\r\ndata: second\n\n".to_vec();
+        let first = drain_next_sse_event_bytes(&mut buf).expect("first block");
+        assert_eq!(
+            parse_sse_data(std::str::from_utf8(&first).unwrap()).as_deref(),
+            Some("first")
+        );
+        let second = drain_next_sse_event_bytes(&mut buf).expect("second block");
+        assert_eq!(
+            parse_sse_data(std::str::from_utf8(&second).unwrap()).as_deref(),
+            Some("second")
+        );
+        assert!(buf.is_empty());
+    }
 }

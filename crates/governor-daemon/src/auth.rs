@@ -14,12 +14,19 @@ pub struct ResolvedAuthToken {
     pub secret: SecretString,
 }
 
-/// Identity and role of an incoming UDS or HTTP caller.
+/// Trusted transport origin determined by the listener (never caller-supplied).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerTransport {
+    Uds,
+    Http,
+}
+
+/// Identity, role, and trusted transport of an incoming UDS or HTTP caller.
 #[derive(Debug, Clone)]
 pub struct CallerContext {
     pub role: CallerRole,
     pub token_id: Option<String>,
-    pub is_uds: bool,
+    pub transport: CallerTransport,
 }
 
 impl CallerContext {
@@ -31,7 +38,7 @@ impl CallerContext {
                 CallerRole::Operator
             },
             token_id: None,
-            is_uds: true,
+            transport: CallerTransport::Uds,
         }
     }
 
@@ -39,7 +46,7 @@ impl CallerContext {
         Self {
             role,
             token_id: Some(token_id),
-            is_uds: false,
+            transport: CallerTransport::Http,
         }
     }
 
@@ -47,7 +54,7 @@ impl CallerContext {
         Self {
             role: CallerRole::Operator,
             token_id: None,
-            is_uds: false,
+            transport: CallerTransport::Http,
         }
     }
 }

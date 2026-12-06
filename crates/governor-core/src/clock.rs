@@ -16,6 +16,12 @@ impl Clock for SystemClock {
     }
 }
 
+impl Clock for Arc<dyn Clock> {
+    fn now(&self) -> DateTime<Utc> {
+        (**self).now()
+    }
+}
+
 /// Manually controlled deterministic clock for offline unit tests.
 #[derive(Debug, Clone)]
 pub struct FakeClock {

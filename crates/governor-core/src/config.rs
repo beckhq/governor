@@ -311,6 +311,25 @@ fn default_hook_timeout_secs() -> u64 {
     120
 }
 
+/// Formats a TOML parse error with 1-based line/column and parser message only,
+/// stripping raw source snippets so inline secret values (such as `auth.tokens[].token`)
+/// are never leaked into logs, CLI output, or RPC error responses.
+pub fn sanitize_toml_error(raw: &str, err: &toml::de::Error) -> String {
+    let msg = err.message();
+    if let Some(span) = err.span() {
+        let offset = span.start.min(raw.len());
+        let prefix = &raw[..offset];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix
+            .rsplit_once('\n')
+            .map_or(prefix.chars().count(), |(_, tail)| tail.chars().count())
+            + 1;
+        format!("line {line}, col {col}: {msg}")
+    } else {
+        msg.to_string()
+    }
+}
+
 impl GovernorConfig {
     /// Parses a `governor.toml` document into a config struct.
     pub fn from_toml_str(input: &str) -> Result<Self, toml::de::Error> {
@@ -531,12 +550,60 @@ impl GovernorConfig {
         {
             return explicit;
         }
-        if let Some(pcfg) = self.first_pool_for_member(resource)
-            && let Some(explicit) = pcfg.quarantine_on_expire
+        if self.daemon.hooks.postcondition.is_some() {
+            return true;
+        }
+        if self
+            .resources
+            .get(resource)
+            .is_some_and(|r| r.hooks.postcondition.is_some())
+        {
+            return true;
+        }
+        // For overlapping pools, fail closed if ANY containing pool configures quarantine or postcondition.
+        for pool in self
+            .pools
+            .values()
+            .filter(|p| p.members.iter().any(|m| m == resource))
+        {
+            if pool.quarantine_on_expire == Some(true) || pool.hooks.postcondition.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn effective_quarantine_on_expire_for_pool(
+        &self,
+        resource: &str,
+        pool: Option<&str>,
+    ) -> bool {
+        if let Some(rcfg) = self.resources.get(resource)
+            && let Some(explicit) = rcfg.quarantine_on_expire
         {
             return explicit;
         }
-        self.effective_hooks(resource, None).postcondition.is_some()
+        if let Some(pool_name) = pool
+            && let Some(pcfg) = self.pools.get(pool_name)
+        {
+            if let Some(explicit) = pcfg.quarantine_on_expire {
+                return explicit;
+            }
+            if pcfg.hooks.postcondition.is_some() {
+                return true;
+            }
+        }
+        self.effective_hooks(resource, pool).postcondition.is_some()
+            || self.effective_quarantine_on_expire(resource)
+    }
+
+    pub fn pool_quarantine_on_expire(&self, pool: &str) -> bool {
+        let Some(pcfg) = self.pools.get(pool) else {
+            return self.daemon.hooks.postcondition.is_some();
+        };
+        pcfg.quarantine_on_expire.unwrap_or_else(|| {
+            pcfg.hooks.postcondition.is_some() || self.daemon.hooks.postcondition.is_some()
+        })
     }
 
     /// Returns merged hooks with precedence: `resource` -> `pool` (explicit or containing) -> `daemon`.
@@ -546,10 +613,9 @@ impl GovernorConfig {
             .get(resource)
             .map(|r| r.hooks.clone())
             .unwrap_or_default();
-        if let Some(pool_cfg) = pool
-            .and_then(|p| self.pools.get(p))
-            .or_else(|| self.first_pool_for_member(resource))
-        {
+        if let Some(pool_cfg) = pool.and_then(|p| self.pools.get(p)) {
+            merged = merged.with_fallback(&pool_cfg.hooks);
+        } else if let Some(pool_cfg) = self.first_pool_for_member(resource) {
             merged = merged.with_fallback(&pool_cfg.hooks);
         }
         merged.with_fallback(&self.daemon.hooks)

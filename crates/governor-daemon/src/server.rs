@@ -3,17 +3,18 @@ use crate::auth::{CallerContext, ResolvedAuthToken, authorize_request, resolve_a
 use crate::hooks::{HookContext, HookEvent, run_hook};
 use crate::http::{HttpListenerBinding, bind_http_listener, serve_http};
 use crate::paths::{RuntimePaths, load_config, resolve_host_id};
-use crate::reaper::{reap_tracked_pgids_for_host, validate_pgid_attachment_for_host};
+use crate::reaper::{reap_tracked_pgids_for_host, validate_pgid_attachment_for_transport};
 use crate::storage::{
     AuditLog, StateDirLock, ensure_existing_dir, load_engine_state, save_engine_state,
     write_pid_file,
 };
 use governor_core::{
-    AuditEvent, AuditEventKind, CallerRole, FenceToken, GovernorConfig, GovernorError, Lease,
-    LeaseMode, RpcRequest, RpcResponse, SystemClock, TrackedPgid,
+    AuditEvent, AuditEventKind, CallerRole, Clock, FenceToken, GovernorConfig, GovernorError,
+    Lease, LeaseMode, RpcRequest, RpcResponse, SystemClock, TrackedPgid,
 };
 use governor_engine::{
-    AcquireOutcome, AcquireRequest, Engine, EngineState, WaiterSource, collect_tracked_pgids,
+    AcquireOutcome, AcquireRequest, Engine, EngineRollbackSnapshot, WaiterSource,
+    collect_tracked_pgids,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -26,7 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 
-pub(crate) type WaiterKey = (String, String, Option<String>);
+pub(crate) type WaiterKey = (String, String, Option<String>, Option<String>);
 type WaiterChannelMap = HashMap<WaiterKey, Vec<(u64, oneshot::Sender<WaitOutcome>)>>;
 
 static WAITER_REG_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -137,12 +138,16 @@ pub(crate) struct DaemonShared {
     pub(crate) paths: RuntimePaths,
     pub(crate) audit_log: AuditLog,
     pub(crate) started_at: Instant,
-    pub(crate) engine: Mutex<Engine<SystemClock>>,
+    pub(crate) engine: Mutex<Engine<Arc<dyn Clock>>>,
+    /// Serializes live config reloads (write lock) against active RPC/sweep transactions (read lock)
+    /// so pool membership, hook snapshots, and canonical target lock sets never diverge mid-transaction.
+    pub(crate) reload_gate: tokio::sync::RwLock<()>,
     resource_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     waiter_channels: Mutex<WaiterChannelMap>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) event_tx: broadcast::Sender<AuditEvent>,
     pub(crate) conn_tracker: Arc<TaskTracker>,
+    pub(crate) mutation_tracker: Arc<TaskTracker>,
     pub(crate) hook_tracker: Arc<TaskTracker>,
 }
 
@@ -230,20 +235,21 @@ impl DaemonShared {
     }
 
     /// Persists engine state atomically; if `save_engine_state` fails, rolls back in-memory
-    /// engine state to `(prev_state, prev_events)` so memory and disk never diverge.
+    /// engine state (including `default_policy` and pending audit events) to `prev_snapshot`
+    /// so memory and disk never diverge.
     ///
     /// Once `save_engine_state` succeeds, audit events are broadcast to live SSE subscribers,
     /// flushed to `audit.jsonl`, and cleared only on success.
     pub(crate) fn commit_locked(
         &self,
-        engine: &mut Engine<SystemClock>,
-        prev_state: EngineState,
-        prev_events: usize,
+        engine: &mut Engine<Arc<dyn Clock>>,
+        prev_snapshot: EngineRollbackSnapshot,
         actor_token_id: Option<&str>,
     ) -> Result<(), DaemonError> {
+        let prev_events = prev_snapshot.events_len;
         engine.tag_pending_events_actor(prev_events, actor_token_id);
         if let Err(err) = save_engine_state(&self.paths.state_path, engine.state()) {
-            engine.restore_state(prev_state, prev_events);
+            engine.restore_state(prev_snapshot);
             return Err(DaemonError::Storage(err));
         }
         let newly_committed: Vec<AuditEvent> = engine.pending_events()[prev_events..].to_vec();
@@ -298,6 +304,7 @@ impl DaemonShared {
             queue_target,
             lease.owner.clone(),
             lease.invocation_id.clone(),
+            lease.actor_token_id.clone(),
         );
         let senders = self
             .waiter_channels
@@ -328,12 +335,14 @@ impl DaemonShared {
         target: &str,
         owner: &str,
         invocation_id: Option<&str>,
+        actor_token_id: Option<&str>,
         reason: String,
     ) {
         let key: WaiterKey = (
             target.to_string(),
             owner.to_string(),
             invocation_id.map(str::to_string),
+            actor_token_id.map(str::to_string),
         );
         let senders = self
             .waiter_channels
@@ -352,8 +361,7 @@ impl DaemonShared {
 pub struct RunningDaemon {
     pub paths: RuntimePaths,
     pub http_addr: Option<SocketAddr>,
-    shutdown_tx: watch::Sender<bool>,
-    hook_tracker: Arc<TaskTracker>,
+    shared: Arc<DaemonShared>,
     join_handle: tokio::task::JoinHandle<Result<(), DaemonError>>,
 }
 
@@ -361,11 +369,16 @@ impl RunningDaemon {
     /// Waits deterministically until all currently spawned background hooks have completed
     /// (useful for sleep-free deterministic tests).
     pub async fn wait_hooks_idle(&self) {
-        self.hook_tracker.wait_idle().await;
+        self.shared.hook_tracker.wait_idle().await;
+    }
+
+    /// Triggers one expiry + watchdog stall sweep immediately (for sleep-free deterministic tests).
+    pub async fn trigger_sweep_now(&self) {
+        run_expiry_sweep(Arc::clone(&self.shared)).await;
     }
 
     pub async fn shutdown(self) -> Result<(), DaemonError> {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shared.shutdown_tx.send(true);
         self.join_handle
             .await
             .map_err(|e| DaemonError::Protocol(format!("daemon task join error: {e}")))?
@@ -382,6 +395,11 @@ pub struct DaemonServer {
 }
 
 impl DaemonServer {
+    #[cfg(test)]
+    pub(crate) fn shared_for_test(&self) -> Arc<DaemonShared> {
+        Arc::clone(&self.shared)
+    }
+
     /// Acquires exclusive ownership of `state_dir`, binds the UDS listener (`0600`), restores
     /// persisted engine state, and applies resource/pool policies from `config`.
     pub async fn bind(config: GovernorConfig, paths: RuntimePaths) -> Result<Self, DaemonError> {
@@ -393,6 +411,17 @@ impl DaemonServer {
         config: GovernorConfig,
         config_path: Option<PathBuf>,
         paths: RuntimePaths,
+    ) -> Result<Self, DaemonError> {
+        Self::bind_with_config_path_and_clock(config, config_path, paths, Arc::new(SystemClock))
+            .await
+    }
+
+    /// Variant of [`DaemonServer::bind_with_config_path`] with an injectable deterministic [`Clock`].
+    pub async fn bind_with_config_path_and_clock(
+        config: GovernorConfig,
+        config_path: Option<PathBuf>,
+        paths: RuntimePaths,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, DaemonError> {
         config
             .validate()
@@ -427,7 +456,7 @@ impl DaemonServer {
 
         let audit_log = AuditLog::new(paths.audit_path.clone());
         let persisted = load_engine_state(&paths.state_path)?;
-        let mut engine = Engine::from_state(SystemClock, persisted);
+        let mut engine = Engine::from_state(clock, persisted);
         engine.apply_config(&config);
         // Discard any crash-restored transient blocking waiters whose sockets disappeared
         // with the previous daemon BEFORE recovery promotion or accepting new connections.
@@ -452,11 +481,13 @@ impl DaemonServer {
             paths,
             started_at: Instant::now(),
             engine: Mutex::new(engine),
+            reload_gate: tokio::sync::RwLock::new(()),
             resource_locks: Mutex::new(HashMap::new()),
             waiter_channels: Mutex::new(HashMap::new()),
             shutdown_tx,
             event_tx,
             conn_tracker: Arc::new(TaskTracker::new()),
+            mutation_tracker: Arc::new(TaskTracker::new()),
             hook_tracker: Arc::new(TaskTracker::new()),
         });
 
@@ -469,8 +500,12 @@ impl DaemonServer {
         })
     }
 
-    /// Runs the daemon accept loop and background expiry/stall sweeper until shutdown or signal.
-    pub async fn run(mut self) -> Result<(), DaemonError> {
+    /// Runs the daemon accept loop and background expiry/stall sweeper until shutdown.
+    pub async fn run(self) -> Result<(), DaemonError> {
+        self.run_inner(false).await
+    }
+
+    async fn run_inner(mut self, enable_sighup: bool) -> Result<(), DaemonError> {
         // Resume any pending PGID reaps persisted prior to a crash/restart before serving traffic.
         recover_pending_reaps(Arc::clone(&self.shared)).await;
 
@@ -481,6 +516,37 @@ impl DaemonServer {
                 serve_http(binding, http_shared, http_shutdown).await;
             })
         });
+
+        #[cfg(unix)]
+        let sighup_handle = if enable_sighup {
+            let sighup_shared = Arc::clone(&self.shared);
+            let mut sighup_shutdown = self.shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                let Ok(mut hup) = signal(SignalKind::hangup()) else {
+                    return;
+                };
+                loop {
+                    tokio::select! {
+                        res = hup.recv() => {
+                            if res.is_none() {
+                                break;
+                            }
+                            let _ = handle_reload_config(&sighup_shared, None).await;
+                        }
+                        _ = sighup_shutdown.changed() => {
+                            if *sighup_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let _ = enable_sighup;
 
         let sweep_shared = Arc::clone(&self.shared);
         let mut sweep_shutdown = self.shutdown_rx.clone();
@@ -550,23 +616,27 @@ impl DaemonServer {
             }
         }
 
-        // Quiesce HTTP server, sweeper, all in-flight connection handlers, and all background hooks
-        // BEFORE performing final durable cleanup and releasing `self._state_lock`.
+        // Quiesce HTTP server, SIGHUP reloader, sweeper, all connection handlers, all detached
+        // HTTP mutations/cleanup tasks, and all inline/background hooks BEFORE final durable
+        // cleanup and releasing `self._state_lock`.
         if let Some(handle) = http_handle {
+            let _ = handle.await;
+        }
+        #[cfg(unix)]
+        if let Some(handle) = sighup_handle {
             let _ = handle.await;
         }
         let _ = sweep_handle.await;
         self.shared.conn_tracker.wait_idle().await;
+        self.shared.mutation_tracker.wait_idle().await;
         self.shared.hook_tracker.wait_idle().await;
 
         {
             let mut engine = self.shared.engine.lock().expect("engine mutex poisoned");
-            let (prev_state, prev_events) = engine.snapshot_state();
+            let prev_snapshot = engine.snapshot_state();
             let removed = engine.remove_transient_waiters();
             if !removed.is_empty() {
-                let _ = self
-                    .shared
-                    .commit_locked(&mut engine, prev_state, prev_events, None);
+                let _ = self.shared.commit_locked(&mut engine, prev_snapshot, None);
             }
         }
 
@@ -583,34 +653,7 @@ impl DaemonServer {
             let _ = shutdown_tx.send(true);
         });
 
-        #[cfg(unix)]
-        {
-            let sighup_shared = Arc::clone(&self.shared);
-            let mut sighup_shutdown = self.shutdown_rx.clone();
-            tokio::spawn(async move {
-                use tokio::signal::unix::{SignalKind, signal};
-                let Ok(mut hup) = signal(SignalKind::hangup()) else {
-                    return;
-                };
-                loop {
-                    tokio::select! {
-                        res = hup.recv() => {
-                            if res.is_none() {
-                                break;
-                            }
-                            let _ = handle_reload_config(&sighup_shared, None).await;
-                        }
-                        _ = sighup_shutdown.changed() => {
-                            if *sighup_shutdown.borrow() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        self.run().await
+        self.run_inner(true).await
     }
 
     /// Binds and spawns the daemon in a background Tokio task (ideal for tests and `governor bench`).
@@ -627,16 +670,26 @@ impl DaemonServer {
         config_path: Option<PathBuf>,
         paths: RuntimePaths,
     ) -> Result<RunningDaemon, DaemonError> {
-        let server = Self::bind_with_config_path(config, config_path, paths.clone()).await?;
+        Self::start_background_with_clock(config, config_path, paths, Arc::new(SystemClock)).await
+    }
+
+    /// Binds and spawns the daemon in a background Tokio task with an injectable deterministic [`Clock`].
+    pub async fn start_background_with_clock(
+        config: GovernorConfig,
+        config_path: Option<PathBuf>,
+        paths: RuntimePaths,
+        clock: Arc<dyn Clock>,
+    ) -> Result<RunningDaemon, DaemonError> {
+        let server =
+            Self::bind_with_config_path_and_clock(config, config_path, paths.clone(), clock)
+                .await?;
         let http_addr = server.shared.http_bound_addr;
-        let shutdown_tx = server.shared.shutdown_tx.clone();
-        let hook_tracker = Arc::clone(&server.shared.hook_tracker);
+        let shared = Arc::clone(&server.shared);
         let join_handle = tokio::spawn(async move { server.run().await });
         Ok(RunningDaemon {
             paths,
             http_addr,
-            shutdown_tx,
-            hook_tracker,
+            shared,
             join_handle,
         })
     }
@@ -648,6 +701,7 @@ async fn recover_pending_reaps(shared: Arc<DaemonShared>) {
         engine.all_pending_reaps()
     };
     for (resource, pr) in pending {
+        let _reload_guard = shared.reload_gate.read().await;
         let _guards = shared.lock_for_target(&resource).await;
         reap_and_reconcile_locked(
             &shared,
@@ -657,6 +711,7 @@ async fn recover_pending_reaps(shared: Arc<DaemonShared>) {
             pr.fence,
             &pr.pgids,
             !pr.requires_postcondition,
+            false,
         )
         .await;
         if pr.requires_postcondition {
@@ -665,10 +720,10 @@ async fn recover_pending_reaps(shared: Arc<DaemonShared>) {
                 "release interrupted by daemon restart before postcondition completed".to_string();
             {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                let (prev_state, prev_events) = engine.snapshot_state();
+                let prev_snapshot = engine.snapshot_state();
                 engine.fail_reap_quarantine(&resource, &pr.lease_id, reason.clone());
                 engine.complete_reap(&resource, &pr.lease_id);
-                let _ = shared.commit_locked(&mut engine, prev_state, prev_events, None);
+                let _ = shared.commit_locked(&mut engine, prev_snapshot, None);
             }
             spawn_on_dirty_hook(
                 &shared,
@@ -762,7 +817,7 @@ async fn write_response<W: AsyncWriteExt + Unpin>(
     }
 }
 
-/// Best-effort bounded write for final shutdown error frames after `shutdown_rx` is already true,
+/// Best-effort bounded write for final shutdown error notices after `shutdown_rx` is already true,
 /// so a wedged/non-reading client can never stall daemon shutdown or retain `StateDirLock`.
 async fn write_shutdown_notice<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
@@ -938,20 +993,19 @@ pub(crate) async fn dispatch_rpc(
         }
         RpcRequest::ReloadConfig => handle_reload_config(shared, actor).await,
         RpcRequest::NextCounter { name, count } => {
+            let _reload_guard = shared.reload_gate.read().await;
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-            let (prev_state, prev_events) = engine.snapshot_state();
+            let prev_snapshot = engine.snapshot_state();
             match engine.next_counter(&name, count) {
-                Ok((start, end)) => {
-                    match shared.commit_locked(&mut engine, prev_state, prev_events, actor) {
-                        Ok(()) => RpcResponse::CounterAllocated {
-                            name,
-                            start,
-                            end,
-                            count,
-                        },
-                        Err(err) => internal_error(err),
-                    }
-                }
+                Ok((start, end)) => match shared.commit_locked(&mut engine, prev_snapshot, actor) {
+                    Ok(()) => RpcResponse::CounterAllocated {
+                        name,
+                        start,
+                        end,
+                        count,
+                    },
+                    Err(err) => internal_error(err),
+                },
                 Err(err) => domain_error(err),
             }
         }
@@ -984,7 +1038,7 @@ pub(crate) async fn dispatch_rpc(
                 wait_timeout_secs: None,
             };
             match begin_acquire_locked(shared, params, caller, false).await {
-                BeginAcquireResult::Immediate(resp) => resp,
+                BeginAcquireResult::Immediate { response, .. } => response,
                 BeginAcquireResult::QueuedWaiting {
                     position, waiter, ..
                 } => RpcResponse::Queued { position, waiter },
@@ -995,6 +1049,7 @@ pub(crate) async fn dispatch_rpc(
             lease_id,
             ttl_secs,
         } => {
+            let _reload_guard = shared.reload_gate.read().await;
             let effective_ttl = ttl_secs.unwrap_or_else(|| {
                 shared
                     .config_snapshot()
@@ -1002,19 +1057,25 @@ pub(crate) async fn dispatch_rpc(
             });
             let _guards = shared.lock_for_target(&resource).await;
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-            let (prev_state, prev_events) = engine.snapshot_state();
+            if caller.role < CallerRole::Operator
+                && let Some(existing) = engine.get_lease(&resource, &lease_id)
+                && existing.actor_token_id.as_deref() != caller.token_id.as_deref()
+            {
+                return domain_error(GovernorError::Unauthorized(
+                    "worker role may only renew its own leases".to_string(),
+                ));
+            }
+            let prev_snapshot = engine.snapshot_state();
             match engine.renew(&resource, &lease_id, effective_ttl) {
-                Ok(lease) => {
-                    match shared.commit_locked(&mut engine, prev_state, prev_events, actor) {
-                        Ok(()) => RpcResponse::Renewed { lease },
-                        Err(err) => internal_error(err),
-                    }
-                }
+                Ok(lease) => match shared.commit_locked(&mut engine, prev_snapshot, actor) {
+                    Ok(()) => RpcResponse::Renewed { lease },
+                    Err(err) => internal_error(err),
+                },
                 Err(err) => domain_error(err),
             }
         }
         RpcRequest::Release { resource, lease_id } => {
-            handle_release(shared, &resource, &lease_id, actor).await
+            handle_release(shared, &resource, &lease_id, caller).await
         }
         RpcRequest::CancelLease {
             resource,
@@ -1040,29 +1101,39 @@ pub(crate) async fn dispatch_rpc(
             start_time_us,
             host_id,
         } => {
+            let _reload_guard = shared.reload_gate.read().await;
             let _guards = shared.lock_for_target(&resource).await;
-            match validate_pgid_attachment_for_host(
+            if caller.role < CallerRole::Operator {
+                let engine = shared.engine.lock().expect("engine mutex poisoned");
+                if let Some(existing) = engine.get_lease(&resource, &lease_id)
+                    && existing.actor_token_id.as_deref() != caller.token_id.as_deref()
+                {
+                    return domain_error(GovernorError::Unauthorized(
+                        "worker role may only attach PGIDs to its own leases".to_string(),
+                    ));
+                }
+            }
+            match validate_pgid_attachment_for_transport(
                 pgid,
                 boot_time_secs,
                 start_time_us,
                 host_id,
                 Some(&shared.host_id),
+                caller.transport,
+                caller.token_id.as_deref(),
             ) {
                 Ok(tracked) => {
                     let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                    let (prev_state, prev_events) = engine.snapshot_state();
+                    let prev_snapshot = engine.snapshot_state();
                     match engine.attach_tracked_pgid(&resource, &lease_id, tracked) {
-                        Ok(_) => {
-                            match shared.commit_locked(&mut engine, prev_state, prev_events, actor)
-                            {
-                                Ok(()) => RpcResponse::PgidAttached {
-                                    resource,
-                                    lease_id,
-                                    pgid,
-                                },
-                                Err(err) => internal_error(err),
-                            }
-                        }
+                        Ok(_) => match shared.commit_locked(&mut engine, prev_snapshot, actor) {
+                            Ok(()) => RpcResponse::PgidAttached {
+                                resource,
+                                lease_id,
+                                pgid,
+                            },
+                            Err(err) => internal_error(err),
+                        },
                         Err(err) => domain_error(err),
                     }
                 }
@@ -1119,24 +1190,23 @@ pub(crate) async fn dispatch_rpc(
             RpcResponse::Queue { resource, waiters }
         }
         RpcRequest::QueueBump { resource, owner } => {
+            let _reload_guard = shared.reload_gate.read().await;
             let _guards = shared.lock_for_target(&resource).await;
             let (err_resp, promote_targets) = {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                let (prev_state, prev_events) = engine.snapshot_state();
+                let prev_snapshot = engine.snapshot_state();
                 match engine.bump(&resource, &owner) {
-                    Ok(()) => {
-                        match shared.commit_locked(&mut engine, prev_state, prev_events, actor) {
-                            Ok(()) => {
-                                let targets = if engine.is_pool(&resource) {
-                                    engine.pool_ordered_members(&resource)
-                                } else {
-                                    vec![resource.clone()]
-                                };
-                                (None, targets)
-                            }
-                            Err(err) => (Some(internal_error(err)), Vec::new()),
+                    Ok(()) => match shared.commit_locked(&mut engine, prev_snapshot, actor) {
+                        Ok(()) => {
+                            let targets = if engine.is_pool(&resource) {
+                                engine.pool_ordered_members(&resource)
+                            } else {
+                                vec![resource.clone()]
+                            };
+                            (None, targets)
                         }
-                    }
+                        Err(err) => (Some(internal_error(err)), Vec::new()),
+                    },
                     Err(err) => (Some(domain_error(err)), Vec::new()),
                 }
             };
@@ -1153,24 +1223,23 @@ pub(crate) async fn dispatch_rpc(
             }
         }
         RpcRequest::QueueReorder { resource, order } => {
+            let _reload_guard = shared.reload_gate.read().await;
             let _guards = shared.lock_for_target(&resource).await;
             let (err_resp, promote_targets) = {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                let (prev_state, prev_events) = engine.snapshot_state();
+                let prev_snapshot = engine.snapshot_state();
                 match engine.reorder(&resource, &order) {
-                    Ok(()) => {
-                        match shared.commit_locked(&mut engine, prev_state, prev_events, actor) {
-                            Ok(()) => {
-                                let targets = if engine.is_pool(&resource) {
-                                    engine.pool_ordered_members(&resource)
-                                } else {
-                                    vec![resource.clone()]
-                                };
-                                (None, targets)
-                            }
-                            Err(err) => (Some(internal_error(err)), Vec::new()),
+                    Ok(()) => match shared.commit_locked(&mut engine, prev_snapshot, actor) {
+                        Ok(()) => {
+                            let targets = if engine.is_pool(&resource) {
+                                engine.pool_ordered_members(&resource)
+                            } else {
+                                vec![resource.clone()]
+                            };
+                            (None, targets)
                         }
-                    }
+                        Err(err) => (Some(internal_error(err)), Vec::new()),
+                    },
                     Err(err) => (Some(domain_error(err)), Vec::new()),
                 }
             };
@@ -1215,7 +1284,10 @@ pub(crate) struct AcquireParams {
 }
 
 pub(crate) enum BeginAcquireResult {
-    Immediate(RpcResponse),
+    Immediate {
+        response: RpcResponse,
+        freshly_minted: bool,
+    },
     QueuedWaiting {
         position: usize,
         waiter: governor_core::Waiter,
@@ -1233,6 +1305,7 @@ pub(crate) async fn begin_acquire_locked(
     caller: &CallerContext,
     register_waiter: bool,
 ) -> BeginAcquireResult {
+    let _reload_guard = shared.reload_gate.read().await;
     let cfg = shared.config_snapshot();
     let effective_ttl = params
         .ttl_secs
@@ -1241,6 +1314,7 @@ pub(crate) async fn begin_acquire_locked(
         params.resource.clone(),
         params.owner.clone(),
         params.invocation_id.clone(),
+        caller.token_id.clone(),
     );
     let acquire_req = AcquireRequest {
         resource: params.resource.clone(),
@@ -1270,7 +1344,10 @@ pub(crate) async fn begin_acquire_locked(
         )
     };
     if let Some(err) = validation_err {
-        return BeginAcquireResult::Immediate(domain_error(err));
+        return BeginAcquireResult::Immediate {
+            response: domain_error(err),
+            freshly_minted: false,
+        };
     }
 
     // Pool acquisition with per-member precondition fallback.
@@ -1281,7 +1358,12 @@ pub(crate) async fn begin_acquire_locked(
         };
         let candidates = match candidates_res {
             Ok(c) => c,
-            Err(err) => return BeginAcquireResult::Immediate(domain_error(err)),
+            Err(err) => {
+                return BeginAcquireResult::Immediate {
+                    response: domain_error(err),
+                    freshly_minted: false,
+                };
+            }
         };
 
         let mut chosen_member: Option<String> = None;
@@ -1293,7 +1375,12 @@ pub(crate) async fn begin_acquire_locked(
                         let engine = shared.engine.lock().expect("engine mutex poisoned");
                         match engine.next_fence_preview(&candidate) {
                             Ok(f) => f,
-                            Err(err) => return BeginAcquireResult::Immediate(domain_error(err)),
+                            Err(err) => {
+                                return BeginAcquireResult::Immediate {
+                                    response: domain_error(err),
+                                    freshly_minted: false,
+                                };
+                            }
                         }
                     };
                     let timeout =
@@ -1314,12 +1401,15 @@ pub(crate) async fn begin_acquire_locked(
                         resource_meta: resource_meta.clone(),
                         dirty_reason: None,
                     };
-                    let outcome = run_hook(&pre_cmd, &ctx, timeout).await;
+                    let outcome = {
+                        let _hook_guard = shared.hook_tracker.enter();
+                        run_hook(&pre_cmd, &ctx, timeout).await
+                    };
                     if !outcome.success {
                         let dirty_reason = format!("precondition failed: {}", outcome.detail);
                         let persist_err = {
                             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                            let (prev_state, prev_events) = engine.snapshot_state();
+                            let prev_snapshot = engine.snapshot_state();
                             engine.mark_dirty(
                                 &candidate,
                                 dirty_reason.clone(),
@@ -1329,11 +1419,14 @@ pub(crate) async fn begin_acquire_locked(
                                 None,
                             );
                             shared
-                                .commit_locked(&mut engine, prev_state, prev_events, actor)
+                                .commit_locked(&mut engine, prev_snapshot, actor)
                                 .err()
                         };
                         if let Some(err) = persist_err {
-                            return BeginAcquireResult::Immediate(internal_error(err));
+                            return BeginAcquireResult::Immediate {
+                                response: internal_error(err),
+                                freshly_minted: false,
+                            };
                         }
                         spawn_on_dirty_hook(
                             shared,
@@ -1357,19 +1450,17 @@ pub(crate) async fn begin_acquire_locked(
 
         let acquire_result = {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-            let (prev_state, prev_events) = engine.snapshot_state();
+            let prev_snapshot = engine.snapshot_state();
             let res = if let Some(member) = chosen_member.as_deref() {
                 engine.acquire_on_pool_member(acquire_req, member)
             } else {
                 engine.acquire_or_enqueue(acquire_req)
             };
             match res {
-                Ok(out) => {
-                    match shared.commit_locked(&mut engine, prev_state, prev_events, actor) {
-                        Ok(()) => Ok(out),
-                        Err(err) => Err(internal_error(err)),
-                    }
-                }
+                Ok(out) => match shared.commit_locked(&mut engine, prev_snapshot, actor) {
+                    Ok(()) => Ok(out),
+                    Err(err) => Err(internal_error(err)),
+                },
                 Err(err) => Err(domain_error(err)),
             }
         };
@@ -1393,6 +1484,7 @@ pub(crate) async fn begin_acquire_locked(
                 &params.resource,
                 &params.owner,
                 params.invocation_id.as_deref(),
+                actor,
                 params.mode,
                 params.priority,
                 params.max_shared_readers,
@@ -1406,7 +1498,12 @@ pub(crate) async fn begin_acquire_locked(
         if let Some(next_fence_res) = pre_info {
             let next_fence = match next_fence_res {
                 Ok(f) => f,
-                Err(err) => return BeginAcquireResult::Immediate(domain_error(err)),
+                Err(err) => {
+                    return BeginAcquireResult::Immediate {
+                        response: domain_error(err),
+                        freshly_minted: false,
+                    };
+                }
             };
             let timeout = Duration::from_secs(cfg.effective_hook_timeout_secs(&params.resource));
             let ctx = HookContext {
@@ -1421,12 +1518,15 @@ pub(crate) async fn begin_acquire_locked(
                 resource_meta: cfg.resource_meta(&params.resource),
                 dirty_reason: None,
             };
-            let outcome = run_hook(&pre_cmd, &ctx, timeout).await;
+            let outcome = {
+                let _hook_guard = shared.hook_tracker.enter();
+                run_hook(&pre_cmd, &ctx, timeout).await
+            };
             if !outcome.success {
                 let dirty_reason = format!("precondition failed: {}", outcome.detail);
                 let persist_err = {
                     let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                    let (prev_state, prev_events) = engine.snapshot_state();
+                    let prev_snapshot = engine.snapshot_state();
                     engine.mark_dirty(
                         &params.resource,
                         dirty_reason.clone(),
@@ -1436,11 +1536,14 @@ pub(crate) async fn begin_acquire_locked(
                         None,
                     );
                     shared
-                        .commit_locked(&mut engine, prev_state, prev_events, actor)
+                        .commit_locked(&mut engine, prev_snapshot, actor)
                         .err()
                 };
                 if let Some(err) = persist_err {
-                    return BeginAcquireResult::Immediate(internal_error(err));
+                    return BeginAcquireResult::Immediate {
+                        response: internal_error(err),
+                        freshly_minted: false,
+                    };
                 }
                 spawn_on_dirty_hook(
                     shared,
@@ -1453,22 +1556,25 @@ pub(crate) async fn begin_acquire_locked(
                     params.meta.clone(),
                     dirty_reason,
                 );
-                return BeginAcquireResult::Immediate(RpcResponse::Error {
-                    code: "precondition_failed".to_string(),
-                    message: format!(
-                        "precondition hook failed for `{}`: {}",
-                        params.resource, outcome.detail
-                    ),
-                });
+                return BeginAcquireResult::Immediate {
+                    response: RpcResponse::Error {
+                        code: "precondition_failed".to_string(),
+                        message: format!(
+                            "precondition hook failed for `{}`: {}",
+                            params.resource, outcome.detail
+                        ),
+                    },
+                    freshly_minted: false,
+                };
             }
         }
     }
 
     let acquire_result = {
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
+        let prev_snapshot = engine.snapshot_state();
         match engine.acquire_or_enqueue(acquire_req) {
-            Ok(out) => match shared.commit_locked(&mut engine, prev_state, prev_events, actor) {
+            Ok(out) => match shared.commit_locked(&mut engine, prev_snapshot, actor) {
                 Ok(()) => Ok(out),
                 Err(err) => Err(internal_error(err)),
             },
@@ -1494,7 +1600,12 @@ fn finish_begin_acquire(
 ) -> BeginAcquireResult {
     let outcome = match acquire_result {
         Ok(out) => out,
-        Err(err_resp) => return BeginAcquireResult::Immediate(err_resp),
+        Err(err_resp) => {
+            return BeginAcquireResult::Immediate {
+                response: err_resp,
+                freshly_minted: false,
+            };
+        }
     };
     match outcome {
         AcquireOutcome::Granted {
@@ -1504,15 +1615,24 @@ fn finish_begin_acquire(
             if freshly_minted {
                 spawn_on_grant_hook(shared, lease.clone());
             }
-            BeginAcquireResult::Immediate(RpcResponse::Granted { lease })
+            BeginAcquireResult::Immediate {
+                response: RpcResponse::Granted { lease },
+                freshly_minted,
+            }
         }
-        AcquireOutcome::Busy { queue_len } => BeginAcquireResult::Immediate(RpcResponse::Busy {
-            resource: resource.to_string(),
-            queue_len,
-        }),
+        AcquireOutcome::Busy { queue_len } => BeginAcquireResult::Immediate {
+            response: RpcResponse::Busy {
+                resource: resource.to_string(),
+                queue_len,
+            },
+            freshly_minted: false,
+        },
         AcquireOutcome::Queued { position, waiter } => {
             if !should_register_waiter {
-                return BeginAcquireResult::Immediate(RpcResponse::Queued { position, waiter });
+                return BeginAcquireResult::Immediate {
+                    response: RpcResponse::Queued { position, waiter },
+                    freshly_minted: false,
+                };
             }
             let (tx, rx) = oneshot::channel();
             let reg_id = shared.register_waiter(waiter_key.clone(), tx);
@@ -1544,13 +1664,13 @@ where
     let begin = begin_acquire_locked(shared, params, caller, true).await;
 
     let (waiter_key, reg_id, mut wait_rx) = match begin {
-        BeginAcquireResult::Immediate(resp) => {
-            let granted_lease = match &resp {
-                RpcResponse::Granted { lease } => Some(lease.clone()),
-                _ => None,
-            };
-            if let Err(err) = write_response(writer, &resp, shutdown_rx).await {
-                if let Some(lease) = granted_lease {
+        BeginAcquireResult::Immediate {
+            response,
+            freshly_minted,
+        } => {
+            if let Err(err) = write_response(writer, &response, shutdown_rx).await {
+                if freshly_minted && let RpcResponse::Granted { lease } = response {
+                    let _reload_guard = shared.reload_gate.read().await;
                     let _guards = shared.lock_for_target(&lease.resource).await;
                     cancel_undelivered_lease_without_promote_locked(
                         shared,
@@ -1616,6 +1736,7 @@ where
                         }
                         Err(err) => {
                             if delivery.mark_failed() {
+                                let _reload_guard = shared.reload_gate.read().await;
                                 let _guards = shared.lock_for_target(&delivery.lease.resource).await;
                                 cancel_undelivered_lease_without_promote_locked(
                                     shared,
@@ -1692,8 +1813,9 @@ where
 
 /// Settles a blocking subscriber exiting via timeout, EOF, HTTP disconnect, or shutdown.
 ///
-/// Acquires canonical locks BEFORE unregistering so settlement is strictly serialized with
-/// `promote_and_notify_locked`, and cancels a promoted lease ONLY if every subscriber failed.
+/// Acquires reload read lock + canonical locks BEFORE unregistering so settlement is strictly
+/// serialized with `promote_and_notify_locked` and live config reload, and cancels a promoted
+/// lease ONLY if every subscriber failed.
 pub(crate) async fn settle_abandoned_subscriber(
     shared: &Arc<DaemonShared>,
     waiter_key: &WaiterKey,
@@ -1701,6 +1823,7 @@ pub(crate) async fn settle_abandoned_subscriber(
     wait_rx: &mut oneshot::Receiver<WaitOutcome>,
     reason: &str,
 ) {
+    let _reload_guard = shared.reload_gate.read().await;
     let _guards = shared.lock_for_target(&waiter_key.0).await;
     match shared.unregister_waiter(waiter_key, reg_id) {
         UnregisterOutcome::StillSubscribed => {}
@@ -1710,6 +1833,7 @@ pub(crate) async fn settle_abandoned_subscriber(
                 &waiter_key.0,
                 &waiter_key.1,
                 waiter_key.2.as_deref(),
+                waiter_key.3.as_deref(),
             )
             .await;
         }
@@ -1740,7 +1864,7 @@ pub(crate) async fn cancel_undelivered_lease_without_promote_locked(
 ) {
     let removed_res = {
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
+        let prev_snapshot = engine.snapshot_state();
         match engine.cancel_lease_without_promote(
             resource,
             Some(lease_id),
@@ -1748,7 +1872,7 @@ pub(crate) async fn cancel_undelivered_lease_without_promote_locked(
             Some(reason.to_string()),
         ) {
             Ok(removed) => shared
-                .commit_locked(&mut engine, prev_state, prev_events, None)
+                .commit_locked(&mut engine, prev_snapshot, None)
                 .map(|()| removed),
             Err(_) => return,
         }
@@ -1764,6 +1888,7 @@ pub(crate) async fn cancel_undelivered_lease_without_promote_locked(
                 removed.fence,
                 &tracked,
                 true,
+                false,
             )
             .await;
         }
@@ -1775,12 +1900,18 @@ async fn cancel_abandoned_waiter_locked(
     target: &str,
     owner: &str,
     invocation_id: Option<&str>,
+    actor_token_id: Option<&str>,
 ) -> Result<(), GovernorError> {
     let promote_targets = {
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
-        let _ = engine.cancel_waiter_without_promote(target, owner, invocation_id)?;
-        let _ = shared.commit_locked(&mut engine, prev_state, prev_events, None);
+        let prev_snapshot = engine.snapshot_state();
+        let _ = engine.cancel_waiter_by_key_without_promote(
+            target,
+            owner,
+            invocation_id,
+            actor_token_id,
+        )?;
+        let _ = shared.commit_locked(&mut engine, prev_snapshot, None);
         if engine.is_pool(target) {
             engine.pool_ordered_members(target)
         } else {
@@ -1822,29 +1953,6 @@ async fn handle_reload_config(
         };
     }
 
-    let old_config = shared.config_snapshot();
-    let mut warnings = Vec::new();
-    if old_config.daemon.socket != new_config.daemon.socket {
-        warnings.push("`daemon.socket` changed; restart daemon to apply".to_string());
-    }
-    if old_config.daemon.state_dir != new_config.daemon.state_dir {
-        warnings.push("`daemon.state_dir` changed; restart daemon to apply".to_string());
-    }
-    if old_config.daemon.http.listen != new_config.daemon.http.listen {
-        warnings.push("`daemon.http.listen` changed; restart daemon to apply".to_string());
-    }
-    if old_config.daemon.http.tls_cert != new_config.daemon.http.tls_cert
-        || old_config.daemon.http.tls_key != new_config.daemon.http.tls_key
-    {
-        warnings.push("`daemon.http.tls_*` changed; restart daemon to apply".to_string());
-    }
-    if old_config.daemon.sweep_interval_ms != new_config.daemon.sweep_interval_ms {
-        warnings.push("`daemon.sweep_interval_ms` changed; restart daemon to apply".to_string());
-    }
-    if loaded_path.is_none() && shared.config_path.is_none() {
-        warnings.push("no governor.toml found; applied default configuration".to_string());
-    }
-
     let resources_count = new_config.resources.len();
     let pools_count = new_config.pools.len();
     let config_path_str = loaded_path
@@ -1852,44 +1960,78 @@ async fn handle_reload_config(
         .or(shared.config_path.as_ref())
         .map(|p| p.display().to_string());
 
-    // Apply engine config and persist atomically; roll back config/tokens if persistence fails.
-    let persist_res = {
-        let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
-        engine.apply_config(&new_config);
-        engine.record_event(
-            "_daemon",
-            AuditEventKind::ConfigReloaded,
-            None,
-            None,
-            None,
-            Some(format!(
-                "resources={resources_count},pools={pools_count},warnings={}",
-                warnings.len()
-            )),
-        );
-        shared.commit_locked(&mut engine, prev_state, prev_events, actor_token_id)
-    };
-    if let Err(err) = persist_res {
-        return internal_error(err);
-    }
+    // Acquire exclusive reload write lock so all in-flight RPC/sweep transactions drain before
+    // engine policies, pool membership, hook configs, and auth tokens swap atomically.
+    let (warnings, promotable_resources) = {
+        let _reload_write = shared.reload_gate.write().await;
 
-    {
-        let mut cfg_guard = shared.config.write().expect("config rwlock poisoned");
-        *cfg_guard = new_config;
-    }
-    {
-        let mut tok_guard = shared.auth_tokens.write().expect("auth rwlock poisoned");
-        *tok_guard = new_tokens;
-    }
+        let old_config = shared.config_snapshot();
+        let mut warnings = Vec::new();
+        if old_config.daemon.socket != new_config.daemon.socket {
+            warnings.push("`daemon.socket` changed; restart daemon to apply".to_string());
+        }
+        if old_config.daemon.state_dir != new_config.daemon.state_dir {
+            warnings.push("`daemon.state_dir` changed; restart daemon to apply".to_string());
+        }
+        if old_config.daemon.http.listen != new_config.daemon.http.listen {
+            warnings.push("`daemon.http.listen` changed; restart daemon to apply".to_string());
+        }
+        if old_config.daemon.http.tls_cert != new_config.daemon.http.tls_cert
+            || old_config.daemon.http.tls_key != new_config.daemon.http.tls_key
+        {
+            warnings.push("`daemon.http.tls_*` changed; restart daemon to apply".to_string());
+        }
+        if old_config.daemon.sweep_interval_ms != new_config.daemon.sweep_interval_ms {
+            warnings
+                .push("`daemon.sweep_interval_ms` changed; restart daemon to apply".to_string());
+        }
+        if loaded_path.is_none() && shared.config_path.is_none() {
+            warnings.push("no governor.toml found; applied default configuration".to_string());
+        }
+
+        // Apply engine config and persist atomically; roll back full engine snapshot (including
+        // `default_policy`) if persistence fails, leaving `config` and `auth_tokens` untouched.
+        let persist_res = {
+            let mut engine = shared.engine.lock().expect("engine mutex poisoned");
+            let prev_snapshot = engine.snapshot_state();
+            engine.apply_config(&new_config);
+            engine.record_event(
+                "_daemon",
+                AuditEventKind::ConfigReloaded,
+                None,
+                None,
+                None,
+                Some(format!(
+                    "resources={resources_count},pools={pools_count},warnings={}",
+                    warnings.len()
+                )),
+            );
+            shared.commit_locked(&mut engine, prev_snapshot, actor_token_id)
+        };
+        if let Err(err) = persist_res {
+            return internal_error(err);
+        }
+
+        {
+            let mut cfg_guard = shared.config.write().expect("config rwlock poisoned");
+            *cfg_guard = new_config;
+        }
+        {
+            let mut tok_guard = shared.auth_tokens.write().expect("auth rwlock poisoned");
+            *tok_guard = new_tokens;
+        }
+
+        let promotable = {
+            let engine = shared.engine.lock().expect("engine mutex poisoned");
+            engine.resources_with_promotable_waiters()
+        };
+        (warnings, promotable)
+    };
 
     // Trigger promotions on any resources that now have promotable waiters (e.g. capacity grew
     // or new members were added to an existing pool).
-    let promotable_resources = {
-        let engine = shared.engine.lock().expect("engine mutex poisoned");
-        engine.resources_with_promotable_waiters()
-    };
     for res in promotable_resources {
+        let _reload_guard = shared.reload_gate.read().await;
         let _guards = shared.lock_for_target(&res).await;
         let _ = promote_and_notify_locked(shared, &res).await;
     }
@@ -1906,9 +2048,11 @@ async fn handle_release(
     shared: &Arc<DaemonShared>,
     resource: &str,
     lease_id: &str,
-    actor_token_id: Option<&str>,
+    caller: &CallerContext,
 ) -> RpcResponse {
+    let _reload_guard = shared.reload_gate.read().await;
     let _guards = shared.lock_for_target(resource).await;
+    let actor_token_id = caller.token_id.as_deref();
 
     let lease = {
         let engine = shared.engine.lock().expect("engine mutex poisoned");
@@ -1923,6 +2067,14 @@ async fn handle_release(
         }
     };
 
+    if caller.role < CallerRole::Operator
+        && lease.actor_token_id.as_deref() != caller.token_id.as_deref()
+    {
+        return domain_error(GovernorError::Unauthorized(
+            "worker role may only release its own leases".to_string(),
+        ));
+    }
+
     let cfg = shared.config_snapshot();
     let tracked_pgids = collect_tracked_pgids(&lease);
     let post_cmd = if lease.mode == LeaseMode::Exclusive {
@@ -1936,11 +2088,11 @@ async fn handle_release(
         let requires_postcondition = post_cmd.is_some();
         let (removed, reap_targets) = {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-            let (prev_state, prev_events) = engine.snapshot_state();
+            let prev_snapshot = engine.snapshot_state();
             match engine.begin_release_reap(resource, lease_id, requires_postcondition) {
                 Ok(pair) => {
                     if let Err(err) =
-                        shared.commit_locked(&mut engine, prev_state, prev_events, actor_token_id)
+                        shared.commit_locked(&mut engine, prev_snapshot, actor_token_id)
                     {
                         return internal_error(err);
                     }
@@ -1958,6 +2110,7 @@ async fn handle_release(
             removed.fence,
             &reap_targets,
             !requires_postcondition,
+            true,
         )
         .await;
 
@@ -1986,11 +2139,14 @@ async fn handle_release(
                 resource_meta: removed.resource_meta.clone(),
                 dirty_reason: None,
             };
-            let outcome = run_hook(&post_cmd, &ctx, timeout).await;
+            let outcome = {
+                let _hook_guard = shared.hook_tracker.enter();
+                run_hook(&post_cmd, &ctx, timeout).await
+            };
             if !outcome.success {
                 {
                     let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                    let (prev_state, prev_events) = engine.snapshot_state();
+                    let prev_snapshot = engine.snapshot_state();
                     engine.mark_dirty(
                         resource,
                         outcome.detail.clone(),
@@ -2001,7 +2157,7 @@ async fn handle_release(
                     );
                     engine.complete_reap(resource, &removed.lease_id);
                     if let Err(err) =
-                        shared.commit_locked(&mut engine, prev_state, prev_events, actor_token_id)
+                        shared.commit_locked(&mut engine, prev_snapshot, actor_token_id)
                     {
                         return internal_error(err);
                     }
@@ -2030,7 +2186,7 @@ async fn handle_release(
 
         {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-            let (prev_state, prev_events) = engine.snapshot_state();
+            let prev_snapshot = engine.snapshot_state();
             if requires_postcondition {
                 engine.complete_reap(resource, &removed.lease_id);
             }
@@ -2042,9 +2198,7 @@ async fn handle_release(
                 Some(removed.fence),
                 None,
             );
-            if let Err(err) =
-                shared.commit_locked(&mut engine, prev_state, prev_events, actor_token_id)
-            {
+            if let Err(err) = shared.commit_locked(&mut engine, prev_snapshot, actor_token_id) {
                 return internal_error(err);
             }
         }
@@ -2092,19 +2246,20 @@ async fn handle_release(
             resource_meta: lease.resource_meta.clone(),
             dirty_reason: None,
         };
-        let outcome = run_hook(&post_cmd, &ctx, timeout).await;
+        let outcome = {
+            let _hook_guard = shared.hook_tracker.enter();
+            run_hook(&post_cmd, &ctx, timeout).await
+        };
         if !outcome.success {
             {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                let (prev_state, prev_events) = engine.snapshot_state();
+                let prev_snapshot = engine.snapshot_state();
                 let _ = engine.release_without_promote(
                     resource,
                     lease_id,
                     Some(outcome.detail.clone()),
                 );
-                if let Err(err) =
-                    shared.commit_locked(&mut engine, prev_state, prev_events, actor_token_id)
-                {
+                if let Err(err) = shared.commit_locked(&mut engine, prev_snapshot, actor_token_id) {
                     return internal_error(err);
                 }
             }
@@ -2132,12 +2287,11 @@ async fn handle_release(
 
     {
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
+        let prev_snapshot = engine.snapshot_state();
         if let Err(err) = engine.release_without_promote(resource, lease_id, None) {
             return domain_error(err);
         }
-        if let Err(err) = shared.commit_locked(&mut engine, prev_state, prev_events, actor_token_id)
-        {
+        if let Err(err) = shared.commit_locked(&mut engine, prev_snapshot, actor_token_id) {
             return internal_error(err);
         }
     }
@@ -2158,7 +2312,14 @@ struct ReapBatchOutcome {
 }
 
 /// Reaps tracked PGIDs under canonical locks and reconciles the persisted `PendingReap` entry.
-/// Skips remote-host PGIDs cleanly without signalling or falsely quarantining.
+///
+/// Remote-host PGIDs are NEVER signalled locally. On cooperative clean `release`
+/// (`allow_remote_clean_release = true`), skipped remote PGIDs are accepted because the
+/// authenticated remote runner has already reaped its own child locally. On forced expiry,
+/// cancellation, or crash recovery (`allow_remote_clean_release = false`), un-reapable remote
+/// PGIDs fail closed and quarantine the resource as `Dirty` so a still-running remote job can
+/// never overlap with the next promoted lease.
+#[allow(clippy::too_many_arguments)]
 async fn reap_and_reconcile_locked(
     shared: &Arc<DaemonShared>,
     resource: &str,
@@ -2167,13 +2328,14 @@ async fn reap_and_reconcile_locked(
     fence: FenceToken,
     tracked: &[TrackedPgid],
     clear_barrier: bool,
+    allow_remote_clean_release: bool,
 ) -> ReapBatchOutcome {
     if tracked.is_empty() {
         if clear_barrier {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-            let (prev_state, prev_events) = engine.snapshot_state();
+            let prev_snapshot = engine.snapshot_state();
             engine.complete_reap(resource, lease_id);
-            let _ = shared.commit_locked(&mut engine, prev_state, prev_events, None);
+            let _ = shared.commit_locked(&mut engine, prev_snapshot, None);
         }
         return ReapBatchOutcome {
             reaped_pgids: Vec::new(),
@@ -2187,8 +2349,13 @@ async fn reap_and_reconcile_locked(
     let mut still_alive_pgids = Vec::new();
     let mut unverifiable_pgids = Vec::new();
     let mut unsafe_pgids = Vec::new();
-    for r in results {
+    let mut remote_hosts = Vec::new();
+    for (t, r) in tracked.iter().zip(results) {
         if r.skipped_remote_host {
+            let host_label = t.host_id.clone().unwrap_or_else(|| "remote".to_string());
+            if !remote_hosts.contains(&host_label) {
+                remote_hosts.push(host_label);
+            }
             continue;
         }
         if r.still_alive {
@@ -2212,13 +2379,17 @@ async fn reap_and_reconcile_locked(
         ))
     } else if !unsafe_pgids.is_empty() {
         Some(format!("unsafe target PGIDs rejected: {unsafe_pgids:?}"))
+    } else if !allow_remote_clean_release && !remote_hosts.is_empty() {
+        Some(format!(
+            "remote PGIDs on host(s) {remote_hosts:?} cannot be reaped locally after forced expiry/cancellation; verify remote process exited and run clear-dirty"
+        ))
     } else {
         None
     };
 
     {
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
+        let prev_snapshot = engine.snapshot_state();
         if let Some(reason) = &failure_reason {
             engine.fail_reap_quarantine(resource, lease_id, reason.clone());
         } else {
@@ -2238,7 +2409,7 @@ async fn reap_and_reconcile_locked(
                 );
             }
         }
-        let _ = shared.commit_locked(&mut engine, prev_state, prev_events, None);
+        let _ = shared.commit_locked(&mut engine, prev_snapshot, None);
     }
 
     if let Some(reason) = &failure_reason {
@@ -2269,18 +2440,57 @@ async fn handle_cancel_lease(
     reason: Option<String>,
     caller: &CallerContext,
 ) -> RpcResponse {
+    let _reload_guard = shared.reload_gate.read().await;
     let _guards = shared.lock_for_target(target).await;
     let actor = caller.token_id.as_deref();
+    let is_worker = caller.role < CallerRole::Operator;
 
-    // Resolve actual resource when `target` is a pool name.
-    let (actual_resource, matched_lease, is_pool) = {
+    // Resolve actual resource and lease (actor-scoped for Worker so shared-owner collisions
+    // never target another worker's lease).
+    let (actual_resource, matched_lease, foreign_lease_exists, is_pool) = {
         let engine = shared.engine.lock().expect("engine mutex poisoned");
         let is_pool = engine.is_pool(target);
         if is_pool {
-            match engine.find_active_lease_in_pool(target, lease_id, owner) {
-                Some((member, lease)) => (member, Some(lease), true),
-                None => (target.to_string(), None, true),
+            if is_worker {
+                match engine.find_active_lease_in_pool_for_actor(target, lease_id, owner, actor) {
+                    Some((member, lease)) => (member, Some(lease), false, true),
+                    None => {
+                        let foreign = engine
+                            .find_active_lease_in_pool(target, lease_id, owner)
+                            .is_some();
+                        (target.to_string(), None, foreign, true)
+                    }
+                }
+            } else {
+                match engine.find_active_lease_in_pool(target, lease_id, owner) {
+                    Some((member, lease)) => (member, Some(lease), false, true),
+                    None => (target.to_string(), None, false, true),
+                }
             }
+        } else if is_worker {
+            let own_match = match (lease_id, owner) {
+                (Some(lid), Some(own)) => engine
+                    .get_lease(target, lid)
+                    .filter(|l| l.owner == own && l.actor_token_id.as_deref() == actor),
+                (Some(lid), None) => engine
+                    .get_lease(target, lid)
+                    .filter(|l| l.actor_token_id.as_deref() == actor),
+                (None, Some(own)) => engine.find_lease_by_owner_for_actor(target, own, actor),
+                (None, None) => None,
+            };
+            let foreign = if own_match.is_none() {
+                match (lease_id, owner) {
+                    (Some(lid), Some(own)) => engine
+                        .get_lease(target, lid)
+                        .is_some_and(|l| l.owner == own),
+                    (Some(lid), None) => engine.get_lease(target, lid).is_some(),
+                    (None, Some(own)) => engine.find_lease_by_owner(target, own).is_some(),
+                    (None, None) => false,
+                }
+            } else {
+                false
+            };
+            (target.to_string(), own_match, foreign, false)
         } else {
             let found = match (lease_id, owner) {
                 (Some(lid), Some(own)) => engine.get_lease(target, lid).filter(|l| l.owner == own),
@@ -2288,45 +2498,71 @@ async fn handle_cancel_lease(
                 (None, Some(own)) => engine.find_lease_by_owner(target, own),
                 (None, None) => None,
             };
-            (target.to_string(), found, false)
+            (target.to_string(), found, false, false)
         }
     };
 
     // Enforce Worker own-cancel scoping (Operator can cancel any lease/waiter).
-    if caller.role < CallerRole::Operator {
-        if let Some(lease) = &matched_lease {
-            if lease.actor_token_id.as_deref() != caller.token_id.as_deref() {
-                return domain_error(GovernorError::Unauthorized(
-                    "worker role may only cancel its own leases".to_string(),
-                ));
-            }
-        } else if lease_id.is_none()
+    if is_worker && matched_lease.is_none() {
+        if lease_id.is_none()
             && let Some(own) = owner
         {
-            let waiter = {
+            let (own_waiter, foreign_waiter) = {
                 let engine = shared.engine.lock().expect("engine mutex poisoned");
-                engine.find_waiter_by_owner(target, own)
+                let own_w = engine.find_waiter_by_owner_for_actor(target, own, actor);
+                let foreign_w =
+                    own_w.is_none() && engine.find_waiter_by_owner(target, own).is_some();
+                (own_w, foreign_w)
             };
-            if let Some(w) = waiter
-                && w.actor_token_id.as_deref() != caller.token_id.as_deref()
-            {
-                return domain_error(GovernorError::Unauthorized(
-                    "worker role may only cancel its own waiters".to_string(),
-                ));
+            if own_waiter.is_none() {
+                if foreign_lease_exists {
+                    return domain_error(GovernorError::Unauthorized(
+                        "worker role may only cancel its own leases".to_string(),
+                    ));
+                }
+                if foreign_waiter {
+                    return domain_error(GovernorError::Unauthorized(
+                        "worker role may only cancel its own waiters".to_string(),
+                    ));
+                }
             }
+        } else if foreign_lease_exists {
+            return domain_error(GovernorError::Unauthorized(
+                "worker role may only cancel its own leases".to_string(),
+            ));
         }
     }
 
-    let cancel_res = if matched_lease.is_some() || !is_pool {
+    let cancel_res = if let Some(lease) = &matched_lease {
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
+        let prev_snapshot = engine.snapshot_state();
+        match engine.cancel_lease_without_promote(
+            &actual_resource,
+            Some(&lease.lease_id),
+            None,
+            reason.clone(),
+        ) {
+            Ok(removed) => {
+                let became_dirty = engine
+                    .snapshot_for(&actual_resource)
+                    .and_then(|s| s.dirty_reason);
+                match shared.commit_locked(&mut engine, prev_snapshot, actor) {
+                    Ok(()) => Ok((removed, became_dirty)),
+                    Err(err) => return internal_error(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    } else if !is_pool && !is_worker {
+        let mut engine = shared.engine.lock().expect("engine mutex poisoned");
+        let prev_snapshot = engine.snapshot_state();
         match engine.cancel_lease_without_promote(&actual_resource, lease_id, owner, reason.clone())
         {
             Ok(removed) => {
                 let became_dirty = engine
                     .snapshot_for(&actual_resource)
                     .and_then(|s| s.dirty_reason);
-                match shared.commit_locked(&mut engine, prev_state, prev_events, actor) {
+                match shared.commit_locked(&mut engine, prev_snapshot, actor) {
                     Ok(()) => Ok((removed, became_dirty)),
                     Err(err) => return internal_error(err),
                 }
@@ -2364,6 +2600,7 @@ async fn handle_cancel_lease(
                 removed.fence,
                 &tracked,
                 true,
+                false,
             )
             .await;
 
@@ -2381,21 +2618,28 @@ async fn handle_cancel_lease(
             let target_owner = owner.expect("checked is_some");
             let (waiter_res, promote_targets) = {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                let (prev_state, prev_events) = engine.snapshot_state();
-                match engine.cancel_waiter_without_promote(target, target_owner, None) {
-                    Ok(waiter) => {
-                        match shared.commit_locked(&mut engine, prev_state, prev_events, actor) {
-                            Ok(()) => {
-                                let targets = if engine.is_pool(target) {
-                                    engine.pool_ordered_members(target)
-                                } else {
-                                    vec![target.to_string()]
-                                };
-                                (Ok(waiter), targets)
-                            }
-                            Err(err) => return internal_error(err),
+                let prev_snapshot = engine.snapshot_state();
+                let res = if is_worker {
+                    engine.cancel_waiter_by_owner_for_actor_without_promote(
+                        target,
+                        target_owner,
+                        actor,
+                    )
+                } else {
+                    engine.cancel_waiter_without_promote(target, target_owner, None)
+                };
+                match res {
+                    Ok(waiter) => match shared.commit_locked(&mut engine, prev_snapshot, actor) {
+                        Ok(()) => {
+                            let targets = if engine.is_pool(target) {
+                                engine.pool_ordered_members(target)
+                            } else {
+                                vec![target.to_string()]
+                            };
+                            (Ok(waiter), targets)
                         }
-                    }
+                        Err(err) => return internal_error(err),
+                    },
                     Err(err) => (Err(err), Vec::new()),
                 }
             };
@@ -2405,6 +2649,7 @@ async fn handle_cancel_lease(
                         target,
                         &waiter.owner,
                         waiter.invocation_id.as_deref(),
+                        waiter.actor_token_id.as_deref(),
                         reason.unwrap_or_else(|| "cancelled by operator".to_string()),
                     );
                     for res in promote_targets {
@@ -2432,25 +2677,24 @@ async fn handle_queue_cancel(
     owner: &str,
     actor_token_id: Option<&str>,
 ) -> RpcResponse {
+    let _reload_guard = shared.reload_gate.read().await;
     let _guards = shared.lock_for_target(target).await;
 
     let (removed_waiter, promote_targets) = {
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
+        let prev_snapshot = engine.snapshot_state();
         match engine.cancel_waiter_without_promote(target, owner, None) {
-            Ok(waiter) => {
-                match shared.commit_locked(&mut engine, prev_state, prev_events, actor_token_id) {
-                    Ok(()) => {
-                        let targets = if engine.is_pool(target) {
-                            engine.pool_ordered_members(target)
-                        } else {
-                            vec![target.to_string()]
-                        };
-                        (Ok(waiter), targets)
-                    }
-                    Err(err) => (Err(internal_error(err)), Vec::new()),
+            Ok(waiter) => match shared.commit_locked(&mut engine, prev_snapshot, actor_token_id) {
+                Ok(()) => {
+                    let targets = if engine.is_pool(target) {
+                        engine.pool_ordered_members(target)
+                    } else {
+                        vec![target.to_string()]
+                    };
+                    (Ok(waiter), targets)
                 }
-            }
+                Err(err) => (Err(internal_error(err)), Vec::new()),
+            },
             Err(err) => (Err(domain_error(err)), Vec::new()),
         }
     };
@@ -2463,6 +2707,7 @@ async fn handle_queue_cancel(
         target,
         &waiter.owner,
         waiter.invocation_id.as_deref(),
+        waiter.actor_token_id.as_deref(),
         "removed from queue via queue cancel".to_string(),
     );
 
@@ -2481,14 +2726,14 @@ async fn handle_clear_dirty(
     resource: &str,
     actor_token_id: Option<&str>,
 ) -> RpcResponse {
+    let _reload_guard = shared.reload_gate.read().await;
     let _guards = shared.lock_for_target(resource).await;
 
     {
         let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-        let (prev_state, prev_events) = engine.snapshot_state();
+        let prev_snapshot = engine.snapshot_state();
         engine.clear_dirty_without_promote(resource);
-        if let Err(err) = shared.commit_locked(&mut engine, prev_state, prev_events, actor_token_id)
-        {
+        if let Err(err) = shared.commit_locked(&mut engine, prev_snapshot, actor_token_id) {
             return internal_error(err);
         }
     }
@@ -2556,13 +2801,16 @@ pub(crate) async fn promote_and_notify_locked(
                 resource_meta: cfg.resource_meta(resource),
                 dirty_reason: None,
             };
-            let outcome = run_hook(&cmd, &ctx, timeout).await;
+            let outcome = {
+                let _hook_guard = shared.hook_tracker.enter();
+                run_hook(&cmd, &ctx, timeout).await
+            };
             if !outcome.success {
                 let dirty_reason =
                     format!("precondition failed before promotion: {}", outcome.detail);
                 {
                     let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                    let (prev_state, prev_events) = engine.snapshot_state();
+                    let prev_snapshot = engine.snapshot_state();
                     engine.mark_dirty(
                         resource,
                         dirty_reason.clone(),
@@ -2571,7 +2819,7 @@ pub(crate) async fn promote_and_notify_locked(
                         None,
                         None,
                     );
-                    shared.commit_locked(&mut engine, prev_state, prev_events, None)?;
+                    shared.commit_locked(&mut engine, prev_snapshot, None)?;
                 }
                 spawn_on_dirty_hook(
                     shared,
@@ -2589,18 +2837,19 @@ pub(crate) async fn promote_and_notify_locked(
 
             let maybe_lease = {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                let (prev_state, prev_events) = engine.snapshot_state();
+                let prev_snapshot = engine.snapshot_state();
                 let promoted = match engine.promote_specific_candidate(
                     resource,
                     &cand.source,
                     &cand.waiter.owner,
                     cand.waiter.invocation_id.as_deref(),
+                    cand.waiter.actor_token_id.as_deref(),
                 ) {
                     Ok(opt) => opt,
                     Err(_) => break,
                 };
                 if promoted.is_some() {
-                    shared.commit_locked(&mut engine, prev_state, prev_events, None)?;
+                    shared.commit_locked(&mut engine, prev_snapshot, None)?;
                 }
                 promoted
             };
@@ -2618,18 +2867,19 @@ pub(crate) async fn promote_and_notify_locked(
         // promote the exact winning candidate (or batch of shared waiters).
         let maybe_lease = {
             let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-            let (prev_state, prev_events) = engine.snapshot_state();
+            let prev_snapshot = engine.snapshot_state();
             let promoted = match engine.promote_specific_candidate(
                 resource,
                 &cand.source,
                 &cand.waiter.owner,
                 cand.waiter.invocation_id.as_deref(),
+                cand.waiter.actor_token_id.as_deref(),
             ) {
                 Ok(opt) => opt,
                 Err(_) => break,
             };
             if promoted.is_some() {
-                shared.commit_locked(&mut engine, prev_state, prev_events, None)?;
+                shared.commit_locked(&mut engine, prev_snapshot, None)?;
             }
             promoted
         };
@@ -2846,6 +3096,7 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
     };
 
     for resource in candidate_resources {
+        let _reload_guard = shared.reload_gate.read().await;
         let _guards = shared.lock_for_target(&resource).await;
 
         let (expired, became_dirty_reason) = {
@@ -2853,7 +3104,7 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
             let was_dirty = engine
                 .snapshot_for(&resource)
                 .is_some_and(|s| s.dirty_reason.is_some());
-            let (prev_state, prev_events) = engine.snapshot_state();
+            let prev_snapshot = engine.snapshot_state();
             let expired = engine.expire_resource_without_promote(&resource);
             let now_dirty = if !was_dirty {
                 engine.snapshot_for(&resource).and_then(|s| s.dirty_reason)
@@ -2862,7 +3113,7 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
             };
             if !expired.is_empty()
                 && shared
-                    .commit_locked(&mut engine, prev_state, prev_events, None)
+                    .commit_locked(&mut engine, prev_snapshot, None)
                     .is_err()
             {
                 continue;
@@ -2901,16 +3152,17 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
                 pr.fence,
                 &pr.pgids,
                 !pr.requires_postcondition,
+                false,
             )
             .await;
             if pr.requires_postcondition {
                 let reason = "release interrupted before postcondition completed".to_string();
                 {
                     let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                    let (prev_state, prev_events) = engine.snapshot_state();
+                    let prev_snapshot = engine.snapshot_state();
                     engine.fail_reap_quarantine(&resource, &pr.lease_id, reason.clone());
                     engine.complete_reap(&resource, &pr.lease_id);
-                    let _ = shared.commit_locked(&mut engine, prev_state, prev_events, None);
+                    let _ = shared.commit_locked(&mut engine, prev_snapshot, None);
                 }
                 spawn_on_dirty_hook(
                     &shared,
@@ -2951,6 +3203,7 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
         if *shared.shutdown_tx.borrow() {
             break;
         }
+        let _reload_guard = shared.reload_gate.read().await;
         let _guards = shared.lock_for_target(&resource).await;
         // Re-verify lease is still active and not yet warned under lock.
         let still_candidate = {
@@ -2981,17 +3234,20 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
                 resource_meta: lease.resource_meta.clone(),
                 dirty_reason: None,
             };
-            let outcome = run_hook(&check_cmd, &ctx, timeout).await;
+            let outcome = {
+                let _hook_guard = shared.hook_tracker.enter();
+                run_hook(&check_cmd, &ctx, timeout).await
+            };
             if outcome.success {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                let (prev_state, prev_events) = engine.snapshot_state();
+                let prev_snapshot = engine.snapshot_state();
                 if engine.touch_lease_activity(&resource, &lease.lease_id) {
-                    let _ = shared.commit_locked(&mut engine, prev_state, prev_events, None);
+                    let _ = shared.commit_locked(&mut engine, prev_snapshot, None);
                 }
             } else {
                 let transitioned = {
                     let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                    let (prev_state, prev_events) = engine.snapshot_state();
+                    let prev_snapshot = engine.snapshot_state();
                     let changed = engine.mark_lease_stalled(
                         &resource,
                         &lease.lease_id,
@@ -2999,7 +3255,7 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
                     );
                     if changed {
                         shared
-                            .commit_locked(&mut engine, prev_state, prev_events, None)
+                            .commit_locked(&mut engine, prev_snapshot, None)
                             .is_ok()
                     } else {
                         false
@@ -3013,12 +3269,12 @@ async fn run_expiry_sweep(shared: Arc<DaemonShared>) {
             let reason = "idle_warn_after exceeded".to_string();
             let transitioned = {
                 let mut engine = shared.engine.lock().expect("engine mutex poisoned");
-                let (prev_state, prev_events) = engine.snapshot_state();
+                let prev_snapshot = engine.snapshot_state();
                 let changed =
                     engine.mark_lease_stalled(&resource, &lease.lease_id, Some(reason.clone()));
                 if changed {
                     shared
-                        .commit_locked(&mut engine, prev_state, prev_events, None)
+                        .commit_locked(&mut engine, prev_snapshot, None)
                         .is_ok()
                 } else {
                     false
