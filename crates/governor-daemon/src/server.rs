@@ -740,6 +740,7 @@ impl DaemonServer {
         }
 
         cleanup_runtime_files(&self.shared.paths);
+        drop(self._state_lock);
         Ok(())
     }
 

@@ -70,6 +70,21 @@ impl StateDirLock {
     }
 }
 
+impl Drop for StateDirLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // Explicitly unlock before closing the FD so a concurrent `fork()` -> `execve()`
+            // window in the same process can never keep the `flock` held past `StateDirLock` drop.
+            // SAFETY: `self._file` is a valid open file descriptor.
+            unsafe {
+                let _ = libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
 fn reject_symlink_if_exists(path: &Path) -> Result<(), StorageError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(StorageError::UnsafePath(
