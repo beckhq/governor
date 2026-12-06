@@ -14,6 +14,7 @@
       Boolean(sessionStorage.getItem(SESSION_TOKEN_KEY)) ||
       sessionStorage.getItem(SESSION_OP_UNLOCKED_KEY) === "1",
     sseAbort: null,
+    sseRetryMs: 1000,
   };
 
   const els = {
@@ -516,6 +517,24 @@
     }
   }
 
+  function scheduleEventReconnect(ctrl) {
+    if (ctrl.signal.aborted || state.sseAbort !== ctrl) return;
+    setStreamState("Reconnecting", "warn");
+    const delay = state.sseRetryMs;
+    state.sseRetryMs = Math.min(delay * 2, 15000);
+    window.setTimeout(() => {
+      if (state.sseAbort !== ctrl || ctrl.signal.aborted) return;
+      fetchSnapshot().then((ok) => {
+        if (state.sseAbort !== ctrl || ctrl.signal.aborted) return;
+        if (ok) {
+          startEventStream();
+        } else {
+          scheduleEventReconnect(ctrl);
+        }
+      });
+    }, delay);
+  }
+
   async function startEventStream() {
     if (state.sseAbort) {
       state.sseAbort.abort();
@@ -535,6 +554,7 @@
       if (!resp.ok || !resp.body) {
         throw new Error(`HTTP ${resp.status}`);
       }
+      state.sseRetryMs = 1000;
       setStreamState("Live SSE", "ok");
 
       const reader = resp.body.getReader();
@@ -552,16 +572,11 @@
           handleSseEvent(block);
         }
       }
+
+      // Clean EOF (e.g. graceful daemon restart): reconnect with exponential backoff.
+      scheduleEventReconnect(ctrl);
     } catch (err) {
-      if (ctrl.signal.aborted) return;
-      setStreamState("Reconnecting", "warn");
-      window.setTimeout(() => {
-        if (state.sseAbort === ctrl) {
-          fetchSnapshot().then((ok) => {
-            if (ok) startEventStream();
-          });
-        }
-      }, 2000);
+      scheduleEventReconnect(ctrl);
     }
   }
 

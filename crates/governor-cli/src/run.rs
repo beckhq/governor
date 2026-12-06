@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use governor_core::{
     GovernorConfig, LeaseMode, RpcRequest, RpcResponse, TrackedPgid, validate_meta_keys,
 };
@@ -8,7 +8,8 @@ use governor_daemon::{
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -78,13 +79,17 @@ pub async fn execute_run(
         wait_timeout_secs: opts.wait_timeout_secs,
     };
 
+    let acq_sent_at = tokio::time::Instant::now();
+    let saw_queued = Arc::new(AtomicBool::new(false));
     let acquire_resp = if opts.no_wait {
         client.request(&req).await
     } else {
         let res_name = opts.resource.clone();
         let quiet_json = opts.json;
+        let queued_flag = Arc::clone(&saw_queued);
         client
             .acquire_streaming(&req, move |pos| {
+                queued_flag.store(true, Ordering::Relaxed);
                 if !quiet_json {
                     eprintln!(
                         "governor: queued for `{res_name}` (position {pos}), waiting for slot..."
@@ -93,6 +98,7 @@ pub async fn execute_run(
             })
             .await
     };
+    let acq_received_at = tokio::time::Instant::now();
 
     let lease = match acquire_resp {
         Ok(RpcResponse::Granted { lease }) => lease,
@@ -152,14 +158,29 @@ pub async fn execute_run(
         }
     };
 
-    // Preserve the exact granted TTL without inflating short 1-2s TTLs.
+    // Derive TTL strictly from the hub's own `(expires_at - granted_at)` delta and anchor
+    // enforcement on local monotonic `tokio::time::Instant` so worker/hub wall-clock skew
+    // never causes false immediate expiry or missed local deadlines.
+    let granted_duration = (lease.expires_at - lease.granted_at)
+        .to_std()
+        .unwrap_or(Duration::ZERO);
     let granted_ttl_secs = (lease.expires_at - lease.granted_at).num_seconds().max(1) as u64;
-    let renew_every = Duration::from_millis((granted_ttl_secs * 1000 / 3).max(250));
+    let renew_every = if client.is_remote() {
+        // Cap remote HTTP heartbeat cadence at 15s so forced cancellations are detected promptly.
+        Duration::from_millis((granted_ttl_secs * 1000 / 3).clamp(250, 15_000))
+    } else {
+        Duration::from_millis((granted_ttl_secs * 1000 / 3).max(250))
+    };
     let grace = Duration::from_secs(config.effective_reap_grace_secs(&lease.resource));
-    let initial_deadline: DateTime<Utc> = lease.expires_at;
+    let grant_anchor = if saw_queued.load(Ordering::Relaxed) {
+        acq_received_at
+    } else {
+        acq_sent_at
+    };
+    let initial_deadline = grant_anchor + granted_duration;
 
-    // Fail closed immediately if the lease already reached its deadline before spawning.
-    if Utc::now() >= initial_deadline {
+    // Fail closed immediately if the lease already reached its monotonic deadline before spawning.
+    if tokio::time::Instant::now() >= initial_deadline {
         let _ = client
             .request(&RpcRequest::CancelLease {
                 resource: lease.resource.clone(),
@@ -333,6 +354,7 @@ pub async fn execute_run(
                         lease_id: hb_lease_id.clone(),
                         ttl_secs: Some(granted_ttl_secs),
                     };
+                    let renew_sent_at = tokio::time::Instant::now();
                     tokio::select! {
                         _ = &mut hb_stop_rx => break,
                         _ = &mut deadline_sleep => {
@@ -344,7 +366,11 @@ pub async fn execute_run(
                         resp = hb_client.request_with_timeout(&req, rpc_timeout) => {
                             match resp {
                                 Ok(RpcResponse::Renewed { lease }) => {
-                                    ack_deadline = lease.expires_at;
+                                    let renewed_dur = lease
+                                        .last_activity_at
+                                        .and_then(|t| (lease.expires_at - t).to_std().ok())
+                                        .unwrap_or_else(|| Duration::from_secs(granted_ttl_secs));
+                                    ack_deadline = renew_sent_at + renewed_dur;
                                 }
                                 Ok(RpcResponse::Error { message, .. }) => {
                                     let _ = hb_lost_tx.send(format!(
@@ -359,7 +385,7 @@ pub async fn execute_run(
                                     break;
                                 }
                                 Err(err) => {
-                                    if Utc::now() >= ack_deadline {
+                                    if tokio::time::Instant::now() >= ack_deadline {
                                         let _ = hb_lost_tx.send(format!(
                                             "daemon unreachable past lease deadline: {err}"
                                         ));
@@ -509,13 +535,8 @@ async fn reap_child_and_pgid(
     reap_res
 }
 
-fn remaining_until(deadline: DateTime<Utc>) -> Duration {
-    let ms = (deadline - Utc::now()).num_milliseconds();
-    if ms <= 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_millis(ms as u64)
-    }
+fn remaining_until(deadline: tokio::time::Instant) -> Duration {
+    deadline.saturating_duration_since(tokio::time::Instant::now())
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> u8 {

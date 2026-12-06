@@ -1,26 +1,129 @@
 use governor_core::{FenceToken, LeaseMode, RpcRequest, RpcResponse, parse_duration_secs};
 use governor_daemon::DaemonClient;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_INFLIGHT_MCP_TOOLS: usize = 64;
 
-#[derive(Debug, Deserialize)]
-struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
-    #[serde(default)]
+struct ParsedJsonRpcRequest {
     id: Option<Value>,
     method: String,
-    #[serde(default)]
     params: Value,
 }
 
-/// Runs the pure-Rust MCP stdio server reading JSON-RPC 2.0 frames from stdin and writing
-/// strictly JSON-RPC 2.0 frames to stdout (diagnostics go to stderr only).
+fn is_valid_jsonrpc_id(v: &Value) -> bool {
+    matches!(v, Value::String(_) | Value::Number(_) | Value::Null)
+}
+
+fn id_map_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_else(|_| "null".to_string())
+}
+
+fn parse_jsonrpc_envelope(raw: &str) -> Result<ParsedJsonRpcRequest, Value> {
+    let value: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32700,
+                    "message": format!("parse error: {err}")
+                }
+            }));
+        }
+    };
+
+    let Some(obj) = value.as_object() else {
+        return Err(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": "invalid request: JSON-RPC message must be an object"
+            }
+        }));
+    };
+
+    let valid_id = match obj.get("id") {
+        None => None,
+        Some(v) if is_valid_jsonrpc_id(v) => Some(v.clone()),
+        Some(_) => {
+            return Err(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": "invalid request: `id` must be a string, number, or null"
+                }
+            }));
+        }
+    };
+
+    let resp_id = valid_id.clone().unwrap_or(Value::Null);
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(json!({
+            "jsonrpc": "2.0",
+            "id": resp_id,
+            "error": {
+                "code": -32600,
+                "message": "invalid request: `jsonrpc` must be \"2.0\""
+            }
+        }));
+    }
+
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
+        return Err(json!({
+            "jsonrpc": "2.0",
+            "id": resp_id,
+            "error": {
+                "code": -32600,
+                "message": "invalid request: `method` must be a non-empty string"
+            }
+        }));
+    };
+
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+
+    Ok(ParsedJsonRpcRequest {
+        id: valid_id,
+        method: method.to_string(),
+        params,
+    })
+}
+
+struct InflightToolGuard {
+    key: String,
+    inflight: Arc<StdMutex<HashMap<String, tokio::task::AbortHandle>>>,
+    active_count: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
+}
+
+impl Drop for InflightToolGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.inflight.lock() {
+            map.remove(&self.key);
+        }
+        if self.active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
+/// Runs the pure-Rust MCP stdio server reading JSON-RPC 2.0 messages from stdin and writing
+/// strictly JSON-RPC 2.0 messages to stdout (diagnostics go to stderr only).
 pub async fn run_mcp_stdio(client: DaemonClient) -> ExitCode {
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
@@ -34,15 +137,26 @@ pub async fn run_mcp_stdio(client: DaemonClient) -> ExitCode {
 }
 
 /// Generic async I/O MCP loop (testable offline via `tokio::io::duplex`).
+///
+/// Spawns `tools/call` handlers concurrently (bounded to 64 in-flight calls) so a blocking
+/// `governor_acquire` never stalls other calls on the same MCP session, supports
+/// `notifications/cancelled`, and aborts/drains in-flight tool calls cleanly on stdin EOF.
 pub async fn serve_mcp_io<R, W>(
     client: DaemonClient,
     mut reader: R,
-    mut writer: W,
+    writer: W,
 ) -> Result<(), std::io::Error>
 where
     R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
+    let writer = Arc::new(AsyncMutex::new(writer));
+    let inflight: Arc<StdMutex<HashMap<String, tokio::task::AbortHandle>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+    let active_count = Arc::new(AtomicUsize::new(0));
+    let idle_notify = Arc::new(Notify::new());
+    let tool_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_MCP_TOOLS));
+
     let mut line = String::new();
     loop {
         line.clear();
@@ -55,21 +169,27 @@ where
             continue;
         }
 
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+        let req = match parse_jsonrpc_envelope(trimmed) {
             Ok(r) => r,
-            Err(err) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {
-                        "code": -32700,
-                        "message": format!("parse error: {err}")
-                    }
-                });
-                write_json_line(&mut writer, &err_resp).await?;
+            Err(err_resp) => {
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &err_resp).await?;
                 continue;
             }
         };
+
+        // Handle client-initiated cancellation notifications immediately.
+        if req.method == "notifications/cancelled" {
+            if let Some(req_id) = req.params.get("requestId") {
+                let key = id_map_key(req_id);
+                if let Ok(mut map) = inflight.lock()
+                    && let Some(handle) = map.remove(&key)
+                {
+                    handle.abort();
+                }
+            }
+            continue;
+        }
 
         // JSON-RPC notifications have no `id` and MUST NOT receive a response.
         if req.id.is_none() || req.method.starts_with("notifications/") {
@@ -77,18 +197,17 @@ where
         }
         let id = req.id.unwrap_or(Value::Null);
 
-        let response = match req.method.as_str() {
+        match req.method.as_str() {
             "initialize" => {
-                let requested_version = req
-                    .params
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .unwrap_or(PROTOCOL_VERSION);
-                json!({
+                let requested = req.params.get("protocolVersion").and_then(Value::as_str);
+                let negotiated = requested
+                    .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+                    .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                let response = json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "protocolVersion": requested_version,
+                        "protocolVersion": negotiated,
                         "capabilities": {
                             "tools": {}
                         },
@@ -97,61 +216,135 @@ where
                             "version": env!("CARGO_PKG_VERSION")
                         }
                     }
-                })
+                });
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &response).await?;
             }
-            "ping" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {}
-            }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": tool_definitions()
-                }
-            }),
+            "ping" => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {}
+                });
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &response).await?;
+            }
+            "tools/list" => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": tool_definitions()
+                    }
+                });
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &response).await?;
+            }
             "tools/call" => {
-                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+                let Ok(permit) = Arc::clone(&tool_sem).try_acquire_owned() else {
+                    let busy_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": format!("too many concurrent MCP tool calls (max {MAX_INFLIGHT_MCP_TOOLS})")
+                        }
+                    });
+                    let mut w = writer.lock().await;
+                    write_json_line(&mut *w, &busy_resp).await?;
+                    continue;
+                };
+
+                let name = req
+                    .params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let args = req
                     .params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match dispatch_tool(&client, name, &args).await {
-                    Ok((resp, is_error)) => {
-                        let text =
-                            serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into());
-                        json!({
+
+                let key = id_map_key(&id);
+                let task_client = client.clone();
+                let task_writer = Arc::clone(&writer);
+                let task_inflight = Arc::clone(&inflight);
+                let task_active = Arc::clone(&active_count);
+                let task_notify = Arc::clone(&idle_notify);
+                let guard_key = key.clone();
+
+                active_count.fetch_add(1, Ordering::AcqRel);
+                let guard = InflightToolGuard {
+                    key: guard_key,
+                    inflight: task_inflight,
+                    active_count: task_active,
+                    idle_notify: task_notify,
+                };
+                let handle = tokio::spawn(async move {
+                    let _permit = permit;
+                    let _guard = guard;
+
+                    let response = match dispatch_tool(&task_client, &name, &args).await {
+                        Ok((resp, is_error)) => {
+                            let text =
+                                serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into());
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": is_error
+                                }
+                            })
+                        }
+                        Err((code, message)) => json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": text }],
-                                "isError": is_error
+                            "error": {
+                                "code": code,
+                                "message": message
                             }
-                        })
-                    }
-                    Err((code, message)) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": code,
-                            "message": message
-                        }
-                    }),
+                        }),
+                    };
+
+                    let mut w = task_writer.lock().await;
+                    let _ = write_json_line(&mut *w, &response).await;
+                });
+
+                if let Ok(mut map) = inflight.lock() {
+                    map.insert(key, handle.abort_handle());
                 }
             }
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32601,
-                    "message": format!("method not found: {other}")
-                }
-            }),
-        };
+            other => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("method not found: {other}")
+                    }
+                });
+                let mut w = writer.lock().await;
+                write_json_line(&mut *w, &response).await?;
+            }
+        }
+    }
 
-        write_json_line(&mut writer, &response).await?;
+    // Abort and drain all in-flight tool calls on stdin EOF so abandoned blocking acquires
+    // immediately close their daemon streams and cancel queued waiters.
+    if let Ok(mut map) = inflight.lock() {
+        for (_, handle) in map.drain() {
+            handle.abort();
+        }
+    }
+    loop {
+        let notified = idle_notify.notified();
+        if active_count.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        notified.await;
     }
     Ok(())
 }
@@ -768,5 +961,236 @@ mod tests {
         drop(client_w);
         server_task.await.unwrap();
         daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_concurrent_blocking_acquire_does_not_freeze_session_and_supports_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("state").join("mcp-conc.sock");
+        let paths = resolve_runtime_paths(Some(&sock), &GovernorConfig::default());
+        let daemon = DaemonServer::start_background(GovernorConfig::default(), paths.clone())
+            .await
+            .unwrap();
+        let client = DaemonClient::new(&paths.socket_path);
+
+        let (mut client_w, server_r) = tokio::io::duplex(16384);
+        let (server_w, client_r) = tokio::io::duplex(16384);
+        let server_task = tokio::spawn(async move {
+            serve_mcp_io(client, BufReader::new(server_r), server_w)
+                .await
+                .unwrap();
+        });
+        let mut reader = BufReader::new(client_r);
+
+        async fn send_msg(w: &mut tokio::io::DuplexStream, msg: Value) {
+            let mut s = serde_json::to_string(&msg).unwrap();
+            s.push('\n');
+            w.write_all(s.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+        }
+        async fn read_msg(r: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            serde_json::from_str(line.trim()).unwrap()
+        }
+
+        // Hold resource via lane-1.
+        send_msg(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "governor_acquire",
+                    "arguments": { "resource": "conc-res", "owner": "lane-1", "no_wait": true }
+                }
+            }),
+        )
+        .await;
+        let r1 = read_msg(&mut reader).await;
+        let lease_id =
+            serde_json::from_str::<Value>(r1["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()["lease"]["lease_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+        // Start a blocking acquire for lane-2 (id=10) that will wait in the queue.
+        send_msg(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "governor_acquire",
+                    "arguments": { "resource": "conc-res", "owner": "lane-2" }
+                }
+            }),
+        )
+        .await;
+
+        // While id=10 is blocked, send governor_status (id=11) on the SAME session: must return immediately!
+        send_msg(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "governor_status", "arguments": { "resource": "conc-res" } }
+            }),
+        )
+        .await;
+        let r11 = tokio::time::timeout(std::time::Duration::from_secs(2), read_msg(&mut reader))
+            .await
+            .expect("status must not block behind waiting acquire");
+        assert_eq!(r11["id"], 11);
+
+        // Now release lane-1 on the SAME session (id=12); both id=12 (release) and id=10 (lane-2 granted)
+        // must complete!
+        send_msg(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "governor_release",
+                    "arguments": { "resource": "conc-res", "lease_id": lease_id }
+                }
+            }),
+        )
+        .await;
+
+        let mut seen = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let msg =
+                tokio::time::timeout(std::time::Duration::from_secs(2), read_msg(&mut reader))
+                    .await
+                    .expect("both release and promoted acquire should complete");
+            let id = msg["id"].as_i64().unwrap();
+            seen.insert(id, msg);
+        }
+        assert!(seen.contains_key(&10));
+        assert!(seen.contains_key(&12));
+        let lane2_body: Value =
+            serde_json::from_str(seen[&10]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(lane2_body["lease"]["owner"], "lane-2");
+
+        // Also verify `notifications/cancelled` aborts a blocked waiter cleanly.
+        send_msg(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "governor_acquire",
+                    "arguments": { "resource": "conc-res", "owner": "lane-3" }
+                }
+            }),
+        )
+        .await;
+        send_msg(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 20 }
+            }),
+        )
+        .await;
+        send_msg(
+            &mut client_w,
+            json!({ "jsonrpc": "2.0", "id": 21, "method": "ping" }),
+        )
+        .await;
+        let r21 = tokio::time::timeout(std::time::Duration::from_secs(2), read_msg(&mut reader))
+            .await
+            .expect("ping after cancellation");
+        assert_eq!(r21["id"], 21);
+
+        drop(client_w);
+        server_task.await.unwrap();
+        daemon.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_validates_jsonrpc_envelope_and_negotiates_protocol_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("state").join("mcp-env.sock");
+        let paths = resolve_runtime_paths(Some(&sock), &GovernorConfig::default());
+        let client = DaemonClient::new(&paths.socket_path);
+
+        let (mut client_w, server_r) = tokio::io::duplex(8192);
+        let (server_w, client_r) = tokio::io::duplex(8192);
+        let server_task = tokio::spawn(async move {
+            serve_mcp_io(client, BufReader::new(server_r), server_w)
+                .await
+                .unwrap();
+        });
+        let mut reader = BufReader::new(client_r);
+
+        async fn raw_rpc(
+            w: &mut tokio::io::DuplexStream,
+            r: &mut BufReader<tokio::io::DuplexStream>,
+            raw: &str,
+        ) -> Value {
+            w.write_all(raw.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            serde_json::from_str(line.trim()).unwrap()
+        }
+
+        // Invalid JSON -> -32700
+        let parse_err = raw_rpc(&mut client_w, &mut reader, "{not-json").await;
+        assert_eq!(parse_err["error"]["code"], -32700);
+
+        // Missing/wrong jsonrpc -> -32600
+        let bad_ver = raw_rpc(
+            &mut client_w,
+            &mut reader,
+            r#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#,
+        )
+        .await;
+        assert_eq!(bad_ver["error"]["code"], -32600);
+        assert_eq!(bad_ver["id"], 1);
+
+        // Object id -> -32600
+        let bad_id = raw_rpc(
+            &mut client_w,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":{"bad":true},"method":"ping"}"#,
+        )
+        .await;
+        assert_eq!(bad_id["error"]["code"], -32600);
+
+        // Supported version 2024-11-05 is echoed back
+        let init_old = raw_rpc(
+            &mut client_w,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        )
+        .await;
+        assert_eq!(init_old["result"]["protocolVersion"], "2024-11-05");
+
+        // Unsupported version negotiates down to server's latest supported version
+        let init_future = raw_rpc(
+            &mut client_w,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
+        )
+        .await;
+        assert_eq!(
+            init_future["result"]["protocolVersion"],
+            DEFAULT_PROTOCOL_VERSION
+        );
+
+        drop(client_w);
+        server_task.await.unwrap();
     }
 }
