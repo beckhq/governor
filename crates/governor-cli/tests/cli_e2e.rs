@@ -493,3 +493,79 @@ fn cli_run_max_runtime_terminates_child_cancels_lease_and_exits_124() {
         "lease must be cancelled after --max-runtime termination"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_run_reaps_surviving_grandchild_after_clean_leader_exit_and_releases_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("state").join("e2e-grandchild.sock");
+    let pid_file = dir.path().join("grandchild.pid");
+    let _guard = DaemonGuard {
+        bin: env!("CARGO_BIN_EXE_governor").to_string(),
+        socket: socket.clone(),
+    };
+
+    // Direct child spawns a detached grandchild in the same PGID and exits 0 immediately.
+    let out = governor(&socket)
+        .args([
+            "run",
+            "-r",
+            "display",
+            "--owner",
+            "lane:grandchild",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+                pid_file.display()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "governor run should reap surviving grandchild cleanly and release (stderr: {})",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("grandchild pid written")
+        .trim()
+        .parse()
+        .expect("valid pid");
+    let rc = unsafe { libc::kill(pid, 0) };
+    assert_ne!(
+        rc, 0,
+        "detached grandchild pid {pid} should be reaped before lease release"
+    );
+
+    let status_out = governor(&socket)
+        .args(["--json", "status", "-r", "display"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["resources"][0]["status"], "idle");
+
+    let audit_out = governor(&socket)
+        .args(["--json", "audit", "-r", "display", "--limit", "10"])
+        .output()
+        .unwrap();
+    assert!(audit_out.status.success());
+    let audit_json: serde_json::Value = serde_json::from_slice(&audit_out.stdout).unwrap();
+    let kinds: Vec<&str> = audit_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(
+        kinds.contains(&"released"),
+        "expected clean release in audit log, got: {kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&"cancelled"),
+        "did not expect lease cancellation in audit log, got: {kinds:?}"
+    );
+}

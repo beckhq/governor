@@ -23,9 +23,9 @@ pub use paths::{
 };
 pub use reaper::{
     ReapResult, capture_tracked_pgid, capture_tracked_pgid_with_host, current_boot_time_secs,
-    is_pgid_alive, is_safe_target_pgid, process_start_time_us, reap_pgid, reap_pgids,
-    reap_tracked_pgid, reap_tracked_pgid_for_host, reap_tracked_pgids, reap_tracked_pgids_for_host,
-    validate_pgid_attachment, validate_pgid_attachment_for_host,
+    is_pgid_alive, is_safe_target_pgid, process_start_time_us, reap_owned_child_pgid, reap_pgid,
+    reap_pgids, reap_tracked_pgid, reap_tracked_pgid_for_host, reap_tracked_pgids,
+    reap_tracked_pgids_for_host, validate_pgid_attachment, validate_pgid_attachment_for_host,
 };
 pub use server::{DaemonServer, RunningDaemon};
 pub use storage::{

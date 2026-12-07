@@ -306,9 +306,16 @@ enum IdentityVerdict {
 }
 
 /// Fail-closed check whether a persisted `TrackedPgid` still matches the host boot time
-/// and exact leader process start time. Missing anchors or missing live leader info return
-/// `Unverifiable` rather than allowing blind signalling.
-fn verify_tracked_identity(tracked: &TrackedPgid) -> IdentityVerdict {
+/// and exact leader process start time. Missing anchors or mismatched live leader start times
+/// never pass; when `allow_reaped_leader` is false (daemon-side reaping), a missing live leader
+/// returns `Unverifiable`. When `allow_reaped_leader` is true (direct-parent reaping immediately
+/// after `child.wait()`), a missing leader PID (`None`) passes only when boot time matches and
+/// an exact spawn-time anchor was captured, allowing surviving grandchildren in that isolated
+/// PGID to be reaped while still rejecting any recycled leader PID (`Some(other)` -> `Stale`).
+fn verify_tracked_identity_inner(
+    tracked: &TrackedPgid,
+    allow_reaped_leader: bool,
+) -> IdentityVerdict {
     let (Some(rec_boot), Some(rec_start)) = (tracked.boot_time_secs, tracked.start_time_us) else {
         return IdentityVerdict::Unverifiable;
     };
@@ -321,8 +328,14 @@ fn verify_tracked_identity(tracked: &TrackedPgid) -> IdentityVerdict {
     match process_start_time_us(tracked.pgid) {
         Some(live_start) if live_start == rec_start => IdentityVerdict::Verified,
         Some(_) => IdentityVerdict::Stale,
+        None if allow_reaped_leader => IdentityVerdict::Verified,
         None => IdentityVerdict::Unverifiable,
     }
+}
+
+#[cfg(test)]
+fn verify_tracked_identity(tracked: &TrackedPgid) -> IdentityVerdict {
+    verify_tracked_identity_inner(tracked, false)
 }
 
 /// Reaps a boot/start-time anchored PGID (`SIGTERM` -> `grace` -> `SIGKILL`), re-verifying
@@ -330,7 +343,17 @@ fn verify_tracked_identity(tracked: &TrackedPgid) -> IdentityVerdict {
 ///
 /// Refuses to signal stale post-reboot, PID-reused, or unverifiable (unanchored/leaderless) PGIDs.
 pub async fn reap_tracked_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapResult {
-    reap_tracked_pgid_for_host(tracked, grace, None).await
+    reap_tracked_pgid_inner(tracked, grace, None, false).await
+}
+
+/// Direct-parent variant for `governor run`, which owns the `Child` handle and calls `child.wait()`.
+///
+/// Once the parent reaps its direct child leader via `child.wait()`, any surviving grandchildren
+/// remain in the isolated leaderless PGID (`kill(-pgid, 0) == 0`, `process_start_time_us(pgid) == None`).
+/// POSIX guarantees the PGID cannot be recycled while any member remains alive; this helper
+/// still rejects missing anchors, reboot mismatch, or a recycled leader PID (`Stale`).
+pub async fn reap_owned_child_pgid(tracked: &TrackedPgid, grace: Duration) -> ReapResult {
+    reap_tracked_pgid_inner(tracked, grace, None, true).await
 }
 
 /// Host-aware variant of [`reap_tracked_pgid`]: never signals a remote PGID (`is_remote`,
@@ -340,6 +363,15 @@ pub async fn reap_tracked_pgid_for_host(
     tracked: &TrackedPgid,
     grace: Duration,
     local_host_id: Option<&str>,
+) -> ReapResult {
+    reap_tracked_pgid_inner(tracked, grace, local_host_id, false).await
+}
+
+async fn reap_tracked_pgid_inner(
+    tracked: &TrackedPgid,
+    grace: Duration,
+    local_host_id: Option<&str>,
+    allow_reaped_leader: bool,
 ) -> ReapResult {
     let pgid = tracked.pgid;
     let is_remote = tracked.is_remote
@@ -379,7 +411,7 @@ pub async fn reap_tracked_pgid_for_host(
         };
     }
 
-    match verify_tracked_identity(tracked) {
+    match verify_tracked_identity_inner(tracked, allow_reaped_leader) {
         IdentityVerdict::Stale => {
             return ReapResult {
                 pgid,
@@ -474,7 +506,7 @@ pub async fn reap_tracked_pgid_for_host(
 
         // Re-verify exact identity right before escalating to SIGKILL in case the leader
         // exited and the OS recycled its PID during the grace window.
-        match verify_tracked_identity(tracked) {
+        match verify_tracked_identity_inner(tracked, allow_reaped_leader) {
             IdentityVerdict::Stale => {
                 return ReapResult {
                     pgid,
@@ -940,6 +972,69 @@ mod tests {
         assert!(result.sent_sigterm);
         assert!(result.sent_sigkill);
         assert!(!result.still_alive);
+        assert!(!is_pgid_alive(pgid));
+    }
+
+    #[tokio::test]
+    #[ignore = "OS process-reaping test: run with GOVERNOR_INTEGRATION_TESTS=1 cargo test -- --ignored"]
+    async fn reap_owned_child_pgid_reaps_surviving_grandchild_after_leader_exit_and_rejects_stale()
+    {
+        if std::env::var("GOVERNOR_INTEGRATION_TESTS").ok().as_deref() != Some("1") {
+            return;
+        }
+
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("trap '' TERM; sleep 30 >/dev/null 2>&1 & exit 0");
+        #[cfg(unix)]
+        {
+            // SAFETY: `setpgid(0, 0)` isolates the child and its detached grandchild in one PGID.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        let mut child = cmd.spawn().expect("spawn leader with detached grandchild");
+        let pgid = child.id().expect("child pid") as i32;
+        let tracked = capture_tracked_pgid(pgid);
+
+        // Reap the direct child leader first, leaving only the stubborn grandchild in `pgid`.
+        let status = child.wait().await.expect("wait leader");
+        assert!(status.success());
+        assert!(is_pgid_alive(pgid));
+        assert_eq!(process_start_time_us(pgid), None);
+
+        // Daemon-side `reap_tracked_pgid` remains fail-closed when leader is gone.
+        let daemon_res = reap_tracked_pgid(&tracked, Duration::from_millis(50)).await;
+        assert!(daemon_res.rejected_unverifiable_identity);
+        assert!(!daemon_res.sent_sigterm);
+        assert!(is_pgid_alive(pgid));
+
+        // Direct-parent `reap_owned_child_pgid` still refuses missing anchors.
+        let unanchored = TrackedPgid {
+            pgid,
+            boot_time_secs: None,
+            start_time_us: None,
+            host_id: None,
+            is_remote: false,
+        };
+        let unanchored_res = reap_owned_child_pgid(&unanchored, Duration::from_millis(50)).await;
+        assert!(unanchored_res.rejected_unverifiable_identity);
+        assert!(!unanchored_res.sent_sigterm);
+
+        // With captured spawn anchors, `reap_owned_child_pgid` escalates TERM -> KILL cleanly.
+        let res = reap_owned_child_pgid(&tracked, Duration::from_millis(120)).await;
+        assert!(!res.rejected_unsafe);
+        assert!(!res.rejected_stale_identity);
+        assert!(!res.rejected_unverifiable_identity);
+        assert!(res.sent_sigterm);
+        assert!(res.sent_sigkill);
+        assert!(!res.still_alive);
         assert!(!is_pgid_alive(pgid));
     }
 }

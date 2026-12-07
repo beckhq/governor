@@ -3,7 +3,8 @@ use governor_core::{
     GovernorConfig, LeaseMode, RpcRequest, RpcResponse, TrackedPgid, validate_meta_keys,
 };
 use governor_daemon::{
-    DaemonClient, ReapResult, capture_tracked_pgid_with_host, reap_tracked_pgid, resolve_host_id,
+    DaemonClient, ReapResult, capture_tracked_pgid_with_host, reap_owned_child_pgid,
+    resolve_host_id,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -516,7 +517,7 @@ pub async fn execute_run(
             let _ = hb_task.await;
 
             if let Some(tracked) = &tracked_pgid {
-                let reap_res = reap_tracked_pgid(tracked, grace).await;
+                let reap_res = reap_owned_child_pgid(tracked, grace).await;
                 if reap_res.still_alive
                     || reap_res.rejected_unverifiable_identity
                     || reap_res.rejected_unsafe
@@ -648,7 +649,7 @@ async fn reap_child_and_pgid(
     tracked: &TrackedPgid,
     grace: Duration,
 ) -> ReapResult {
-    let reap_fut = reap_tracked_pgid(tracked, grace);
+    let reap_fut = reap_owned_child_pgid(tracked, grace);
     tokio::pin!(reap_fut);
     let mut child_reaped = false;
     let reap_res = loop {
