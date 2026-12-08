@@ -14,9 +14,20 @@
 > Built at [BeckHQ](https://github.com/beckhq) for engineers running 3–10+ parallel coding agents (`Claude Code`, `Codex`, `Antigravity`, `T3 Code`, `Cursor`) against resources git worktrees cannot isolate: 200 GB native build checkouts (Chromium, AOSP, Unreal, Xcode), shared local Postgres/Docker test fixtures, unlocked GUI displays and iOS/Android simulators, GPU slots, and CPU-saturated test machines.
 
 ```bash
-# Install from source (Rust 1.85+ / edition 2024) or grab a static binary from GitHub Releases
-cargo install --git https://github.com/beckhq/governor governor-cli
+# macOS & Linux (Homebrew — auto-updates via `brew upgrade`)
+brew install beckhq/tap/governor
 
+# Linux native packages (auto-detects pacman / apt / dnf — auto-updates with OS)
+curl -fsSL https://pkg.becklabs.dev/setup-repo.sh | sudo sh -s -- governor
+
+# Or zero-sudo standalone binary (Linux static musl / macOS, installs to ~/.local/bin)
+curl -fsSL https://pkg.becklabs.dev/governor/install.sh | sh
+
+# Or build from source (Rust 1.85+ / edition 2024)
+cargo install --git https://github.com/beckhq/governor governor-cli
+```
+
+```bash
 # Option 1: Hand setup to your coding agent
 governor skill install
 
@@ -27,6 +38,16 @@ governor bench --workers 6
 ```
 
 **Why "Governor"?** In 1788, James Watt's centrifugal flyball governor regulated steam engine speed mechanically through continuous physical feedback — no human operator standing by the throttle. Governor brings the same deterministic discipline to multi-agent swarms: mechanical queueing, fencing, and process reaping happen in 12 milliseconds inside a local Rust daemon, freeing your coordinator LLM for engineering judgment.
+
+---
+
+## Live Console & Embedded UI
+
+Every `governor` binary ships with a self-hosted, zero-CDN **Obsidian Studio** web console embedded directly in Rust (`rust-embed`, self-hosted SIL OFL fonts, live Watt flyball animation, zero external network calls):
+
+<img alt="Governor Obsidian Studio Console — Pools, Member Slots, Dirty Quarantine, Waiter Queues, and Live SSE Audit Stream (anonymized demo instance)" src="./docs/assets/console-hero.png" width="100%" />
+
+*Embedded web console rendered with anonymized demo data: animated Watt flyball mark (`THROTTLING · 62°`), live pool slots (`build-checkouts` with an automated `DIRTY` postcondition quarantine), concurrent shared readers (`local-pg`), prioritized Waiter Queues, and real-time SSE Audit Stream.*
 
 ---
 
@@ -98,7 +119,7 @@ governor bench --workers 6 --json
 Install Governor and its bundled agent skill ([`skills/governor/SKILL.md`](./skills/governor/SKILL.md)), then let your coding agent wire up your resources, hooks, or pools:
 
 ```bash
-cargo install --git https://github.com/beckhq/governor governor-cli
+brew install beckhq/tap/governor   # or: curl -fsSL https://pkg.becklabs.dev/governor/install.sh | sh
 governor skill install
 ```
 
@@ -298,6 +319,12 @@ stall_check = "./scripts/check-progress.sh"
 ## Architecture & Security Guarantees
 
 Governor is split into four strict Rust crates (`governor-core`, `governor-engine`, `governor-daemon`, `governor-cli`) so the core RW-lock, pool, TTL, fencing, and dirty-state machine is 100% pure, deterministic, and I/O-free. See [`ARCHITECTURE.md`](./ARCHITECTURE.md) and [`SECURITY.md`](./SECURITY.md) for full details:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/topology-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/topology-light.svg" />
+  <img alt="Governor lease arbitration, fencing, hooks, and multi-host resource pool architecture" src="./docs/assets/topology-dark.svg" width="100%" />
+</picture>
 
 - **Monotonic fencing persisted before grant acknowledgment:** Every state mutation writes atomically (`write temp → fsync → rename`, mode `0600` inside `0700` dirs) so daemon crashes or restarts never regress or duplicate a fence token.
 - **Secret redaction & constant-time auth:** Tokens are wrapped in `SecretString` (redacted across `Debug`, `Display`, errors, TOML parse diagnostics, and JSON) and compared with `subtle::ConstantTimeEq`.

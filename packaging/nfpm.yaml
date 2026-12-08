@@ -1,0 +1,27 @@
+name: "governor"
+arch: "${ARCH}"
+platform: linux
+version: "${VERSION}"
+release: "1"
+section: utils
+priority: optional
+maintainer: "Beck Labs <pkg@becklabs.dev>"
+description: |
+  Single-binary Rust shared-resource lease arbitrator, RW-lock queue, and fencing daemon for multi-agent swarms
+vendor: "Beck Labs"
+homepage: "https://github.com/beckhq/governor"
+license: "MIT"
+
+contents:
+  - src: dist/governor
+    dst: /usr/bin/governor
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/doc/governor/LICENSE
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/governor/README.md
+    file_info:
+      mode: 0644
