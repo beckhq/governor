@@ -17,8 +17,11 @@ Use `governor` whenever multiple agents or background jobs share resources that 
   # Acquire any healthy member from a named resource pool (exports GOVERNOR_POOL + GOVERNOR_RESOURCE_META_*)
   governor run -r <pool> -- <command...>
 
-  # Zero-config counting semaphore (cap concurrent CPU/test storms on one host)
-  governor run -r cpu-heavy --mode shared --max 2 -- <command...>
+  # Zero-config counting semaphore / shared host compute (cap concurrent heavy builds/sims/renders)
+  governor run -r host-compute --mode shared --max 4 -- <command...>
+
+  # Quiet-machine reservation for comparative performance benchmarks (drains & queues heavy shared jobs while lightweight editing continues)
+  governor run -r host-compute --mode exclusive --ttl 2h -- <command...>
 
   # Shared read-only access (lint, typecheck, read-only test suite)
   governor run -r <resource> --mode shared -- <command...>
@@ -66,6 +69,7 @@ Use `governor` whenever multiple agents or background jobs share resources that 
    - If a resource is `dirty` (failed `precondition`, `postcondition`, or expired exclusive lease under `quarantine_on_expire`), fix the underlying state before running `governor clear-dirty -r <resource>`.
 6. **Keep bearer tokens out of command lines:** When talking to a remote hub (`--url` / `GOVERNOR_URL`), prefer `--token-file` / `GOVERNOR_TOKEN_FILE` over `--token` so secrets stay out of process listings (`ps`).
 7. **Inspect before acting:** Use `governor ls` (alias for `governor status`) or `governor status --json` to view pools, member slots, active fence tokens, stall badges, `reaping` / `dirty` status, and queue depth.
+8. **Use `host-compute` for cross-project heavy work & quiet benchmarks:** On a shared workstation, wrap heavy CPU/GPU builds, simulations, renders, or exports in `governor run -r host-compute --mode shared -- <command...>` (do not wrap lightweight file edits, git commands, or LLM turns). When running a comparative performance benchmark that needs the machine quiet, acquire `host-compute` in `--mode exclusive` — writer-starvation protection drains in-flight heavy jobs and queues new ones until you release, while lightweight work in other projects keeps flowing.
 
 ## 3. Coordinator, Remote Hub, MCP, Console & Daemon Controls
 
